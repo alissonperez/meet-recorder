@@ -45,6 +45,12 @@ base_url: https://openrouter.ai/api/v1
 # this count is also the retry window in hours. Optional; default 72 (~3 days).
 # transcription_max_retries: 72
 
+# Model used for a chunk when transcription_model keeps failing with a retryable
+# error (timeout, network error, HTTP 429/5xx) after its immediate retries, e.g. when
+# the upstream provider is rate-limiting. Non-retryable errors never fall back.
+# Optional; no fallback when omitted.
+# transcription_fallback_model: openai/whisper-large-v3-turbo
+
 # Enable speaker diarization, tagging each transcript line with "Speaker N: ...".
 # Only takes effect when transcription_model is one meet-recorder knows how to request
 # diarization for (see DIARIZATION_PAYLOAD_BUILDERS in meet_recorder/transcriber.py;

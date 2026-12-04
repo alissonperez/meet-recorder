@@ -27,13 +27,20 @@ TRANSCRIPTION_MAX_ATTEMPTS = 3
 # background thread, long enough to ride out a brief blip.
 TRANSCRIPTION_RETRY_BACKOFF_SECONDS = (2, 5)
 RETRYABLE_STATUS_CODES = (429,)
+# Upper bound on a server-provided Retry-After, so a large value can't stall the run.
+TRANSCRIPTION_MAX_RETRY_AFTER_SECONDS = 30
+ERROR_BODY_MAX_LENGTH = 500
 # Owned by naming.py, which also builds the renamed filenames this has to keep parsing.
 FILENAME_TIMESTAMP_FORMAT = naming.RECORDING_TIMESTAMP_FORMAT
 MONTH_FORMAT = '%Y-%m'
 
 
 class TranscriptionError(Exception):
-    pass
+    def __init__(self, message, retryable=False):
+        super().__init__(message)
+        # True when the request failed with a retryable error (timeout, network, 429/5xx)
+        # on every attempt, as opposed to a non-retryable one (bad request, auth, etc.).
+        self.retryable = retryable
 
 
 def _api_key():
@@ -112,22 +119,47 @@ def _is_retryable(error):
     return False
 
 
+def _retry_after_seconds(error):
+    '''The server-requested wait (Retry-After header, in seconds) for an HTTP error, if any.'''
+    if not isinstance(error, httpx.HTTPStatusError):
+        return None
+    try:
+        value = float(error.response.headers.get('Retry-After'))
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return min(max(value, 0), TRANSCRIPTION_MAX_RETRY_AFTER_SECONDS)
+
+
+def _describe_error(error):
+    '''Error text including the response body, which carries the actual reason for e.g.
+    OpenRouter's "Provider returned 429" (an upstream rate limit, not the caller's).'''
+    if isinstance(error, httpx.HTTPStatusError):
+        body = getattr(error.response, 'text', None)
+        if isinstance(body, str) and body.strip():
+            return f'{error} | response: {body.strip()[:ERROR_BODY_MAX_LENGTH]}'
+    return str(error)
+
+
 def _post_with_retry(url, payload, headers):
     '''POST the transcription request, retrying retryable failures up to the attempt limit.
 
     Non-retryable failures (4xx other than 429, and anything else) raise on the first
-    attempt without consuming the remaining budget.'''
+    attempt without consuming the remaining budget. The wait before a retry is the fixed
+    backoff, or the server's Retry-After when that is longer.'''
     for attempt in range(1, TRANSCRIPTION_MAX_ATTEMPTS + 1):
         try:
             response = httpx.post(url, json=payload, headers=headers, timeout=120)
             response.raise_for_status()
             return response
         except httpx.HTTPError as e:
-            if not _is_retryable(e) or attempt == TRANSCRIPTION_MAX_ATTEMPTS:
-                raise TranscriptionError(f'Transcription request failed: {e}')
-            backoff = TRANSCRIPTION_RETRY_BACKOFF_SECONDS[attempt - 1]
+            retryable = _is_retryable(e)
+            if not retryable or attempt == TRANSCRIPTION_MAX_ATTEMPTS:
+                raise TranscriptionError(
+                    f'Transcription request failed: {_describe_error(e)}', retryable=retryable,
+                )
+            backoff = max(TRANSCRIPTION_RETRY_BACKOFF_SECONDS[attempt - 1], _retry_after_seconds(e) or 0)
             logger.warning(
-                f'Transcription request failed ({e}); '
+                f'Transcription request failed ({_describe_error(e)}); '
                 f'retrying in {backoff}s (attempt {attempt + 1}/{TRANSCRIPTION_MAX_ATTEMPTS})'
             )
             time.sleep(backoff)
@@ -182,22 +214,22 @@ def _diarized_text(data):
     return '\n'.join(lines)
 
 
-def _transcribe_chunk(chunk_path, config, event=None):
+def _transcribe_chunk_with_model(chunk_path, model, config, event=None):
     with open(chunk_path, 'rb') as f:
         audio_b64 = base64.b64encode(f.read()).decode('ascii')
 
     payload = {
-        'model': config.transcription_model,
+        'model': model,
         'input_audio': {'data': audio_b64, 'format': 'mp3'},
         'language': 'pt',
     }
 
     diarization_requested = False
     if config.transcription_diarization:
-        build_diarization_payload = DIARIZATION_PAYLOAD_BUILDERS.get(config.transcription_model)
+        build_diarization_payload = DIARIZATION_PAYLOAD_BUILDERS.get(model)
         if build_diarization_payload is None:
             logger.warning(
-                f'transcription_diarization is enabled but "{config.transcription_model}" has no '
+                f'transcription_diarization is enabled but "{model}" has no '
                 'known diarization support configured; transcribing without speaker labels'
             )
         else:
@@ -221,6 +253,23 @@ def _transcribe_chunk(chunk_path, config, event=None):
     if diarization_requested:
         return _diarized_text(data)
     return data.get('text', '')
+
+
+def _transcribe_chunk(chunk_path, config, event=None):
+    '''Transcribe one chunk with the primary model; if that keeps failing with a retryable
+    error (e.g. the upstream provider rate-limiting with 429s), retry the chunk once with
+    the configured fallback model. Non-retryable failures never fall back.'''
+    try:
+        return _transcribe_chunk_with_model(chunk_path, config.transcription_model, config, event)
+    except TranscriptionError as e:
+        fallback = getattr(config, 'transcription_fallback_model', None)
+        if not e.retryable or not fallback or fallback == config.transcription_model:
+            raise
+        logger.warning(
+            f'Transcription with "{config.transcription_model}" failed after retries ({e}); '
+            f'falling back to "{fallback}" for this chunk'
+        )
+        return _transcribe_chunk_with_model(chunk_path, fallback, config, event)
 
 
 def _transcribe_audio(mp3_path, config, event=None):

@@ -127,6 +127,9 @@ class Config:
             data.get('transcription_max_retries', DEFAULT_TRANSCRIPTION_MAX_RETRIES)
         )))
         self.transcription_diarization = bool(data.get('transcription_diarization', False))
+        # Optional model used for a chunk when the primary one keeps failing with a
+        # retryable error (e.g. its upstream provider rate-limiting). Absent -> no fallback.
+        self.transcription_fallback_model = data.get('transcription_fallback_model') or None
 
         # Optional, additive Google Calendar section. Absent -> feature disabled.
         self.calendars = [c['name'] for c in (data.get('calendars') or [])]
