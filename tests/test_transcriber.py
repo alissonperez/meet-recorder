@@ -382,6 +382,7 @@ def _chunk_config(**overrides):
         transcription_prompt='Transcreva o áudio.',
         base_url='https://example.test/v1',
         transcription_diarization=False,
+        transcription_fallback_model=None,
     )
     kwargs.update(overrides)
     return Mock(**kwargs)
@@ -643,9 +644,9 @@ def test_split_into_chunks_invokes_ffmpeg_per_chunk(monkeypatch):
 
 # --- Immediate retry (layer 1) ----------------------------------------------
 
-def _status_error(status):
+def _status_error(status, headers=None, text=''):
     return transcriber.httpx.HTTPStatusError(
-        f'{status}', request=Mock(), response=Mock(status_code=status),
+        f'{status}', request=Mock(), response=Mock(status_code=status, headers=headers or {}, text=text),
     )
 
 
@@ -702,6 +703,94 @@ def test_transcribe_chunk_does_not_retry_non_retryable_errors(monkeypatch, tmp_p
         transcriber._transcribe_chunk(str(chunk), _chunk_config())
 
     assert len(attempts) == 1
+
+
+def test_retry_waits_at_least_the_servers_retry_after(monkeypatch, tmp_path):
+    chunk = tmp_path / 'chunk.mp3'
+    chunk.write_bytes(b'audio')
+    _flaky_post(monkeypatch, [_status_error(429, headers={'Retry-After': '9'})])
+    sleeps = []
+    monkeypatch.setattr(transcriber.time, 'sleep', sleeps.append)
+
+    transcriber._transcribe_chunk(str(chunk), _chunk_config())
+
+    assert sleeps == [9]
+
+
+def test_retry_after_is_capped(monkeypatch, tmp_path):
+    chunk = tmp_path / 'chunk.mp3'
+    chunk.write_bytes(b'audio')
+    _flaky_post(monkeypatch, [_status_error(429, headers={'Retry-After': '3600'})])
+    sleeps = []
+    monkeypatch.setattr(transcriber.time, 'sleep', sleeps.append)
+
+    transcriber._transcribe_chunk(str(chunk), _chunk_config())
+
+    assert sleeps == [transcriber.TRANSCRIPTION_MAX_RETRY_AFTER_SECONDS]
+
+
+def test_failure_message_includes_the_response_body(monkeypatch, tmp_path):
+    chunk = tmp_path / 'chunk.mp3'
+    chunk.write_bytes(b'audio')
+    body = '{"error":{"message":"Provider returned 429"}}'
+    _flaky_post(monkeypatch, [_status_error(429, text=body)] * transcriber.TRANSCRIPTION_MAX_ATTEMPTS)
+
+    with pytest.raises(transcriber.TranscriptionError, match='Provider returned 429') as exc:
+        transcriber._transcribe_chunk(str(chunk), _chunk_config())
+
+    assert exc.value.retryable is True
+
+
+def test_falls_back_to_the_fallback_model_after_retryable_exhaustion(monkeypatch, tmp_path):
+    chunk = tmp_path / 'chunk.mp3'
+    chunk.write_bytes(b'audio')
+    attempts = _flaky_post(monkeypatch, [_status_error(429)] * transcriber.TRANSCRIPTION_MAX_ATTEMPTS)
+
+    text = transcriber._transcribe_chunk(str(chunk), _chunk_config(
+        transcription_model='microsoft/mai-transcribe-2', transcription_fallback_model='openai/whisper-large-v3-turbo',
+    ))
+
+    assert text == 'chunk text'
+    models = [a['model'] for a in attempts]
+    assert models == ['microsoft/mai-transcribe-2'] * transcriber.TRANSCRIPTION_MAX_ATTEMPTS + [
+        'openai/whisper-large-v3-turbo'
+    ]
+
+
+def test_fallback_request_omits_primary_only_diarization_fields(monkeypatch, tmp_path):
+    chunk = tmp_path / 'chunk.mp3'
+    chunk.write_bytes(b'audio')
+    attempts = _flaky_post(monkeypatch, [_status_error(429)] * transcriber.TRANSCRIPTION_MAX_ATTEMPTS)
+
+    transcriber._transcribe_chunk(str(chunk), _chunk_config(
+        transcription_model='microsoft/mai-transcribe-2', transcription_diarization=True,
+        transcription_fallback_model='openai/whisper-large-v3-turbo',
+    ))
+
+    assert 'provider' in attempts[0]
+    assert 'provider' not in attempts[-1]
+
+
+def test_no_fallback_on_non_retryable_errors(monkeypatch, tmp_path):
+    chunk = tmp_path / 'chunk.mp3'
+    chunk.write_bytes(b'audio')
+    attempts = _flaky_post(monkeypatch, [_status_error(401)])
+
+    with pytest.raises(transcriber.TranscriptionError):
+        transcriber._transcribe_chunk(str(chunk), _chunk_config(transcription_fallback_model='fallback'))
+
+    assert len(attempts) == 1
+
+
+def test_fallback_failure_is_raised(monkeypatch, tmp_path):
+    chunk = tmp_path / 'chunk.mp3'
+    chunk.write_bytes(b'audio')
+    attempts = _flaky_post(monkeypatch, [_status_error(429)] * (2 * transcriber.TRANSCRIPTION_MAX_ATTEMPTS))
+
+    with pytest.raises(transcriber.TranscriptionError):
+        transcriber._transcribe_chunk(str(chunk), _chunk_config(transcription_fallback_model='fallback'))
+
+    assert len(attempts) == 2 * transcriber.TRANSCRIPTION_MAX_ATTEMPTS
 
 
 def test_transcribe_chunk_missing_api_key_never_reaches_the_request(monkeypatch, tmp_path):
