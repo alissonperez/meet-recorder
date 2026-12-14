@@ -63,21 +63,50 @@ base_url: https://openrouter.ai/api/v1
 # transcript carries speaker labels.
 # transcription_diarization: false
 
-# --- Google Calendar integration (OPTIONAL) ---------------------------------
+# --- Calendar integration (OPTIONAL) ----------------------------------------
 # Entirely optional. If the `calendars:` list below is omitted, the calendar
 # feature is disabled and the app behaves exactly as without it: transcription
 # runs with an LLM-generated title and no enrichment, and auto-record is a no-op.
 #
-# For each account name listed here you must provide two files in the config dir
-# (NEVER in .env or in this file):
+# Each account has a `source`: `google` (the default) or `apple`. Both kinds can
+# be mixed in one list.
+#
+# source: google -- read through the Google Calendar API. For each such account
+# you must provide two files in the config dir (NEVER in .env or in this file):
 #   ~/.config/meet-recorder/credentials/{name}.json  (your Google Cloud OAuth client)
 #   ~/.config/meet-recorder/tokens/{name}.json       (written by `calendar_auth`)
 # Authorize each account once with:
 #   poetry run python main.py calendar_auth --account {name}
 #
+# source: apple -- read from macOS Calendar.app through EventKit. Use this for an
+# account Calendar.app already syncs but whose domain blocks third-party OAuth
+# apps. No credential or token files are needed. `apple_calendars` (required)
+# lists the exact Calendar.app calendar titles to read; a Google account's
+# primary calendar is titled with its email address. Grant Calendar access and
+# list the available titles with:
+#   poetry run python main.py calendar_apple_setup
+# macOS permission notes:
+#   - The grant belongs to the process that asks: Terminal.app for CLI use, and
+#     the resolved Python binary (e.g. ~/.pyenv/versions/3.14.x/bin/python3.14)
+#     when the menu bar app runs under launchd. Upgrading Python changes that
+#     path, so access must be granted again.
+#   - The first prompt needs someone at the screen. If it appears while nobody
+#     answers (e.g. a launchd start at login), the apple account is skipped for
+#     that lookup and retried later; running `calendar_apple_setup` once in the
+#     same context avoids this.
+#   - The grant is broad: any script run by that same binary outside a terminal
+#     also gets full Calendar access.
+#   - Review or revoke it in System Settings > Privacy & Security > Calendars
+#     (or reset it with `tccutil reset Calendar`).
+# Apple accounts do not take part in Meet transcript ingestion (EventKit exposes
+# no event attachments).
+#
 # calendars:
 #   - name: personal
 #   - name: work
+#     source: apple
+#     apple_calendars:
+#       - me@work.example.com
 #
 # Recording-anchored match window (minutes). The larger "before" value absorbs
 # starting a recording late (an event that began up to this many minutes ago

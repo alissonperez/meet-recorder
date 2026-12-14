@@ -1297,6 +1297,22 @@ pyobjc-core = ">=12.2.1"
 pyobjc-framework-Cocoa = ">=12.2.1"
 
 [[package]]
+name = "pyobjc-framework-eventkit"
+version = "12.2.1"
+description = "Wrappers for the framework Accounts on macOS"
+optional = false
+python-versions = ">=3.10"
+groups = ["main"]
+files = [
+    {file = "pyobjc_framework_eventkit-12.2.1-py2.py3-none-any.whl", hash = "sha256:8efb71afaf9a97450ba701a6fee7de79e0cdefe6d71b5f6724e87b2fd68c5bd4"},
+    {file = "pyobjc_framework_eventkit-12.2.1.tar.gz", hash = "sha256:2528a61da2fed7d71933d7e5407414176cfcac2e03fdba4633633f0d646c75fa"},
+]
+
+[package.dependencies]
+pyobjc-core = ">=12.2.1"
+pyobjc-framework-Cocoa = ">=12.2.1"
+
+[[package]]
 name = "pyobjc-framework-libdispatch"
 version = "12.2.1"
 description = "Wrappers for libdispatch on macOS"
@@ -1795,4 +1811,4 @@ zstd = ["backports-zstd (>=1.0.0) ; python_version < \"3.14\""]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.14"
-content-hash = "61de84cbd8a26da8cfc79629b03d8624bdc801709bd4046f9be3576c96928bef"
+content-hash = "01dc0d8385a682a3106542a6f8d722f88e5e59bd4e1c7da9d69d606761f8d823"

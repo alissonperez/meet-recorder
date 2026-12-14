@@ -554,6 +554,42 @@ def test_calendar_poll_kickoff_seeds_cache_and_runs_immediate_check(app_with_cal
     assert event.id in app_with_calendar._prompted_events
 
 
+def test_apple_sourced_events_drive_notification_and_modal(app_with_calendar, monkeypatch):
+    # Apple-only config: events come through the real upcoming_events + EventKit adapter.
+    from meet_recorder import calendar_apple
+    from meet_recorder.config import CalendarAccount
+    from tests.test_calendar_apple import ME, FakeCalendar, FakeEvent, FakeParticipant, FakeStore
+
+    account = CalendarAccount('work', 'apple', [ME])
+    config = app_with_calendar.config
+    config.calendars = ['work']
+    config.calendar_accounts = {'work': account}
+    config.calendar_match_before_minutes = 60
+    config.calendar_match_after_minutes = 15
+    config.ignored_event_slugs = []
+    config.max_attendees = 20
+
+    now = datetime.now().astimezone()
+    me = FakeParticipant(ME, status=2, current=True)
+    started = FakeEvent('Work standup', now - timedelta(minutes=1), attendees=[me], external_id='started')
+    upcoming = FakeEvent('Work 1:1', now + timedelta(minutes=3), attendees=[me], external_id='upcoming')
+    store = FakeStore([FakeCalendar(ME)], {ME: [started, upcoming]})
+    monkeypatch.setattr(calendar_apple, '_to_nsdate', lambda dt: dt)
+    monkeypatch.setattr(calendar_apple, 'ensure_access', lambda timeout=None: store)
+    app_with_calendar._show_alert.return_value = 0
+
+    app_with_calendar._run_calendar_poll(sender=None)
+    app_with_calendar._run_meeting_check(sender=None)
+
+    assert [(e.title, e.calendar) for e in app_with_calendar._cached_events] == [
+        ('Work standup', 'work'), ('Work 1:1', 'work'),
+    ]
+    app_with_calendar._notify.assert_called_once()
+    assert 'Work 1:1' in app_with_calendar._notify.call_args.args[1]
+    app_with_calendar._show_alert.assert_called_once()
+    assert 'started' in app_with_calendar._prompted_events
+
+
 def test_discard_item_enabled_only_while_recording(app):
     assert app.discard_item.callback is None
 

@@ -158,3 +158,35 @@ def test_handler_folder_ingest_reports_nothing_to_ingest(monkeypatch):
     handlers.handler_folder_ingest()
 
     handlers.logger.info.assert_called_with('Nothing to ingest')
+
+
+def test_handler_calendar_apple_setup_lists_calendars_grouped(monkeypatch, capsys):
+    list_calendars = Mock(return_value=[
+        ('Google', ['Holidays', 'me@personal.example.com']),
+        ('Google', ['me@work.example.com']),
+    ])
+    monkeypatch.setattr(handlers.calendar_apple, 'list_calendars', list_calendars)
+
+    handlers.handler_calendar_apple_setup()
+
+    assert list_calendars.call_args.kwargs['timeout'] == handlers.calendar_apple.SETUP_ACCESS_TIMEOUT_SECONDS
+    out = capsys.readouterr().out
+    assert '[Google] "Holidays"\n[Google] "me@personal.example.com"\n\n[Google] "me@work.example.com"' in out
+
+
+def test_handler_calendar_apple_setup_exits_nonzero_when_denied(monkeypatch, capsys):
+    logger = Mock()
+    monkeypatch.setattr(handlers, 'logger', logger)
+    monkeypatch.setattr(
+        handlers.calendar_apple, 'list_calendars',
+        Mock(side_effect=handlers.calendar_apple.AppleCalendarError('macOS Calendar access is denied')),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        handlers.handler_calendar_apple_setup()
+
+    assert exc_info.value.code == 1
+    assert '[' not in capsys.readouterr().out
+    errors = ' '.join(str(c.args[0]) for c in logger.error.call_args_list)
+    assert 'denied' in errors
+    assert 'System Settings > Privacy & Security > Calendars' in errors

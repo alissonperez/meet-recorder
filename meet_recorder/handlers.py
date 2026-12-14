@@ -5,7 +5,7 @@ import time
 from icecream import ic
 
 from meet_recorder import (
-    calendar, consolecolor as ccolor, drive, folder_ingest, meet_ingest, menubar, recorder, transcriber,
+    calendar, calendar_apple, consolecolor as ccolor, drive, folder_ingest, meet_ingest, menubar, recorder, transcriber,
 )
 from meet_recorder.config import load_config
 from meet_recorder.tools import handler
@@ -60,6 +60,35 @@ def handler_calendar_auth(account):
     token_path = calendar.run_auth_flow(account)
 
     logger.info(f'Calendar token for {ccolor.green(account)} saved to {ccolor.green(token_path)}')
+
+
+@handler
+def handler_calendar_apple_setup():
+    '''Grant this process macOS Calendar access and list the Calendar.app calendars to use
+    in `apple_calendars` (run it in the same context as the app: Terminal, or launchd)'''
+
+    ic('requesting macOS Calendar access')
+
+    try:
+        groups = calendar_apple.list_calendars(timeout=calendar_apple.SETUP_ACCESS_TIMEOUT_SECONDS)
+    except calendar_apple.AppleCalendarError as e:
+        logger.error(f'Calendar access not granted: {e}')
+        logger.error(
+            'Re-enable it in System Settings > Privacy & Security > Calendars for the app running '
+            'this command (Terminal, or the Python binary when started by launchd), then run it again.'
+        )
+        raise SystemExit(1)
+
+    logger.info(ccolor.green('macOS Calendar access granted'))
+    if not groups:
+        logger.warning('No calendars are visible to the Calendar store; is the account added in Calendar.app?')
+        return
+
+    print('Calendars by account (copy titles into apple_calendars):')
+    for source_title, titles in groups:
+        print()
+        for title in titles:
+            print(f'[{source_title}] "{title}"')
 
 
 @handler
