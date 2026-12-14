@@ -43,7 +43,7 @@ The system SHALL split audio exceeding a configured chunk duration into sequenti
 - **THEN** the audio is split into sequential chunks of that duration, each is transcribed independently via a separate request, and the resulting texts are concatenated in chronological order with no overlap or deduplication between chunk boundaries
 
 ### Requirement: Speech-to-text transcription
-The system SHALL transcribe the preprocessed audio (or each chunk) by sending a JSON request with base64-encoded audio to an OpenAI-compatible `/audio/transcriptions` endpoint, using the configured transcription model and base URL, SHALL prepend matched calendar event context (event title, description, and attendee names) to the configured transcription prompt when a calendar event matched the recording, and SHALL retry a failed request immediately, up to a bounded limit of 3 total attempts, when the failure is classified as retryable.
+The system SHALL transcribe the preprocessed audio (or each chunk) by sending a JSON request with base64-encoded audio to an OpenAI-compatible `/audio/transcriptions` endpoint, using the configured transcription model and base URL, SHALL prepend matched calendar event context (event title, description, and attendee names) to the configured transcription prompt when a calendar event matched the recording, and SHALL retry a failed request immediately, up to a bounded limit of 3 total attempts, when the failure is classified as retryable, waiting at least the server's `Retry-After` (capped) between attempts. When a `transcription_fallback_model` is configured and a chunk's request still fails with a retryable error after those attempts, the system SHALL retry that chunk with the fallback model (with its own bounded immediate retries) before failing.
 
 #### Scenario: Successful transcription request
 - **WHEN** a preprocessed audio chunk is sent to the transcription endpoint with the configured model and prompt
@@ -72,6 +72,10 @@ The system SHALL transcribe the preprocessed audio (or each chunk) by sending a 
 #### Scenario: Retryable transcription request failure exhausts immediate retries
 - **WHEN** a request to the transcription endpoint fails with a retryable error on every attempt up to the bounded limit of 3 total attempts
 - **THEN** the transcription run fails to its caller with no partial output files written, leaving the caller to decide whether the failure is terminal or deferred for a later retry
+
+#### Scenario: Retryable exhaustion falls back to the fallback model
+- **WHEN** a `transcription_fallback_model` is configured and a chunk's request fails with a retryable error on every attempt with the primary model
+- **THEN** the chunk is sent again with the fallback model (with the same prompt, and diarization fields only if the fallback model supports them), and the run fails only if the fallback also fails
 
 #### Scenario: Non-retryable transcription request failure skips immediate retries
 - **WHEN** a request to the transcription endpoint fails with a non-retryable error (an HTTP 401 response indicating an invalid API key, any other 4xx response other than 429, or a missing API key detected before the request is sent)

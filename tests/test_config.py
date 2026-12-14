@@ -56,6 +56,14 @@ def test_load_config_applies_defaults(tmp_path):
 
     assert config.chunk_duration == DEFAULT_CHUNK_DURATION_SECONDS
     assert config.base_url == DEFAULT_BASE_URL
+    assert config.transcription_fallback_model is None
+
+
+def test_transcription_fallback_model_configured(tmp_path):
+    config_path = tmp_path / 'config.yaml'
+    config_path.write_text(VALID_CONFIG + 'transcription_fallback_model: openai/whisper-large-v3-turbo\n')
+
+    assert load_config(str(config_path)).transcription_fallback_model == 'openai/whisper-large-v3-turbo'
 
 
 def test_calendar_disabled_when_absent(tmp_path):
