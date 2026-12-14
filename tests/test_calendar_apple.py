@@ -479,6 +479,24 @@ def test_query_respects_time_window(monkeypatch, no_eventkit):
     assert store.predicates[0][:2] == (time_min, time_max)
 
 
+def test_query_logs_summary_and_per_event_details(monkeypatch, no_eventkit, caplog):
+    room = FakeParticipant('room@resource.example.com', name='Room 1', kind=ROOM)
+    sync = FakeEvent('Sync', START, attendees=[_me(TENTATIVE), room], external_id='s1')
+    solo = FakeEvent('Focus', START + timedelta(minutes=30), external_id='f1')
+    store = FakeStore([FakeCalendar(ME)], {ME: [sync, solo]})
+    monkeypatch.setattr(calendar_apple, 'ensure_access', lambda timeout=None: store)
+
+    with caplog.at_level('DEBUG', logger='meet_recorder.calendar_apple'):
+        calendar_apple.query_events(APPLE_ACCOUNT, START - timedelta(hours=1), START + timedelta(hours=1))
+
+    info = [r.getMessage() for r in caplog.records if r.levelname == 'INFO']
+    debug = [r.getMessage() for r in caplog.records if r.levelname == 'DEBUG']
+    assert len(info) == 1
+    assert f'"work": 2 event(s) from \'{ME}\'' in info[0]
+    assert any('"Sync"' in m and 'rsvp=tentative' in m and 'attendees=1 rooms=1' in m for m in debug)
+    assert any('"Focus"' in m and 'rsvp=organizer' in m for m in debug)
+
+
 def test_unmatched_titles_warn_and_yield_nothing(monkeypatch, no_eventkit, caplog):
     store = FakeStore([FakeCalendar('Holidays')], {'Holidays': [FakeEvent('Holiday', START)]})
     monkeypatch.setattr(calendar_apple, 'ensure_access', lambda timeout=None: store)

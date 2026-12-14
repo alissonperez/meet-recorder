@@ -193,6 +193,7 @@ def ensure_access(timeout=DEFAULT_ACCESS_TIMEOUT_SECONDS):
         if status == AUTH_FULL_ACCESS:
             if _store is None:
                 _store = _new_store()
+                logger.info('macOS Calendar access: full access; EventKit store ready')
             return _store
 
         if status != AUTH_NOT_DETERMINED:
@@ -209,6 +210,7 @@ def ensure_access(timeout=DEFAULT_ACCESS_TIMEOUT_SECONDS):
 
         # A store created before the grant does not see calendars; start fresh.
         _store = _new_store()
+        logger.info('macOS Calendar access granted; EventKit store ready')
         return _store
 
 
@@ -255,7 +257,32 @@ def query_events(account, time_min, time_max, timeout=DEFAULT_ACCESS_TIMEOUT_SEC
     )
     events = [ek_event_to_dict(e) for e in (store.eventsMatchingPredicate_(predicate) or [])]
     events.sort(key=lambda e: e['start'].get('dateTime') or e['start'].get('date') or '')
+
+    logger.info(
+        f'Apple calendar account "{account.name}": {len(events)} event(s) from '
+        f'{", ".join(repr(str(c.title())) for c in calendars)} '
+        f'between {time_min.isoformat(timespec="minutes")} and {time_max.isoformat(timespec="minutes")}'
+    )
+    for event in events:
+        logger.debug(f'Apple calendar account "{account.name}": {_describe(event)}')
+
     return events
+
+
+def _describe(event):
+    '''One-line summary of an adapted event, to check what EventKit returned.'''
+    start = event['start'].get('dateTime') or f'{event["start"].get("date")} (all-day)'
+    attendees = event.get('attendees') or []
+    me = next((a for a in attendees if a.get('self')), None)
+    if (event.get('organizer') or {}).get('self'):
+        rsvp = 'organizer'
+    else:
+        rsvp = me['responseStatus'] if me else 'not an attendee'
+    rooms = sum(1 for a in attendees if a.get('resource'))
+    return (
+        f'"{event["summary"]}" start={start} rsvp={rsvp} '
+        f'attendees={len(attendees) - rooms} rooms={rooms} id={event["id"]}'
+    )
 
 
 def query_events_safe(account, time_min, time_max):
