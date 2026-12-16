@@ -32,7 +32,7 @@
 ## 7. Integration
 
 - [x] 7.1 Run `make lint` and `poetry run pytest`. Both must pass.
-- [ ] 7.2 End-to-end check on the real machine: configure the work account as `source: apple`, make a short recording during a real work meeting (or transcribe an existing recording whose start time falls inside a work event), and confirm the transcript frontmatter carries the event title and attendees. Then start the menubar through launchd and confirm the autorecord prompt fires for an upcoming work meeting.
+- [x] 7.2 End-to-end check on the real machine: configure the work account as `source: apple`, make a short recording during a real work meeting (or transcribe an existing recording whose start time falls inside a work event), and confirm the transcript frontmatter carries the event title and attendees. Then start the menubar through launchd and confirm the autorecord prompt fires for an upcoming work meeting.
 
 ## Workflow follow-up
 
