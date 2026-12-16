@@ -1,4 +1,5 @@
 import os
+from collections import namedtuple
 
 import yaml
 from slugify import slugify
@@ -57,8 +58,38 @@ REQUIRED_FIELDS = (
 )
 
 
+CALENDAR_SOURCE_GOOGLE = 'google'
+CALENDAR_SOURCE_APPLE = 'apple'
+CALENDAR_SOURCES = (CALENDAR_SOURCE_GOOGLE, CALENDAR_SOURCE_APPLE)
+
+# One `calendars:` entry. `apple_calendars` lists Calendar.app calendar titles and is
+# only set for `apple` accounts.
+CalendarAccount = namedtuple('CalendarAccount', ['name', 'source', 'apple_calendars'])
+
+
 class ConfigError(Exception):
     pass
+
+
+def _parse_calendar_account(entry):
+    name = entry['name']
+    source = entry.get('source') or CALENDAR_SOURCE_GOOGLE
+    if source not in CALENDAR_SOURCES:
+        raise ConfigError(
+            f'Calendar account "{name}" has unsupported source "{source}" '
+            f'(expected one of: {", ".join(CALENDAR_SOURCES)})'
+        )
+
+    apple_calendars = []
+    if source == CALENDAR_SOURCE_APPLE:
+        apple_calendars = [str(t) for t in (entry.get('apple_calendars') or [])]
+        if not apple_calendars:
+            raise ConfigError(
+                f'Calendar account "{name}" has source "apple" but no apple_calendars; '
+                'list the Calendar.app calendar titles to read (see calendar_apple_setup)'
+            )
+
+    return CalendarAccount(name, source, apple_calendars)
 
 
 class AutoRecordConfig:
@@ -131,8 +162,11 @@ class Config:
         # retryable error (e.g. its upstream provider rate-limiting). Absent -> no fallback.
         self.transcription_fallback_model = data.get('transcription_fallback_model') or None
 
-        # Optional, additive Google Calendar section. Absent -> feature disabled.
-        self.calendars = [c['name'] for c in (data.get('calendars') or [])]
+        # Optional, additive calendar section. Absent -> feature disabled. Each account
+        # reads through its own source (Google API or macOS Calendar via EventKit).
+        accounts = [_parse_calendar_account(c) for c in (data.get('calendars') or [])]
+        self.calendars = [a.name for a in accounts]
+        self.calendar_accounts = {a.name: a for a in accounts}
         self.calendar_match_before_minutes = int(
             data.get('calendar_match_before_minutes', DEFAULT_MATCH_BEFORE_MINUTES)
         )

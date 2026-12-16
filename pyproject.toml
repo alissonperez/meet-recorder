@@ -25,6 +25,7 @@ pyobjc-framework-screencapturekit = "^12.2.1"
 pyobjc-framework-coremedia = "^12.2.1"
 pyobjc-framework-quartz = "^12.2.1"
 pyobjc-framework-libdispatch = "^12.2.1"
+pyobjc-framework-eventkit = "^12.2.1"
 
 
 [tool.poetry.group.dev.dependencies]

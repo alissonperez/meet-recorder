@@ -7,8 +7,8 @@ from datetime import datetime, timedelta
 
 from slugify import slugify
 
+from meet_recorder import calendar_apple, drive
 from meet_recorder import config as config_module
-from meet_recorder import drive
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +123,26 @@ def _query_events(account, time_min, time_max):
     return result.get('items', [])
 
 
+def _account_info(config, account):
+    '''The CalendarAccount for `account`; configs without per-account info are Google.'''
+    accounts = getattr(config, 'calendar_accounts', None) or {}
+    return accounts.get(account) or config_module.CalendarAccount(
+        account, config_module.CALENDAR_SOURCE_GOOGLE, []
+    )
+
+
+def _is_apple(config, account):
+    return _account_info(config, account).source == config_module.CALENDAR_SOURCE_APPLE
+
+
+def _query_account(config, account, time_min, time_max):
+    '''Query one account through its source. Apple failures (permission, unmatched
+    calendar titles) are logged inside the Apple backend and yield [].'''
+    if _is_apple(config, account):
+        return calendar_apple.query_events_safe(_account_info(config, account), time_min, time_max)
+    return _query_events(account, time_min, time_max)
+
+
 def _is_declined(event):
     for attendee in (event.get('attendees') or []):
         if attendee.get('self') and attendee.get('responseStatus') == 'declined':
@@ -217,7 +237,7 @@ def _eligible_events(events, config, exclude_declined=True):
 # --- Public lookup APIs ------------------------------------------------------
 
 def find_event(anchor, config):
-    '''Return the best-matching event closest to `anchor` across all accounts, or None.
+    '''Return the best-matching event closest to `anchor` across all accounts (any source), or None.
 
     Accepted events are preferred over tentative/unanswered ones; within the winning
     tier the closest by start-time distance wins. Non-fatal: any error (unconfigured,
@@ -242,7 +262,7 @@ def _find_event(anchor, config):
     candidates = []
     for account in config.calendars:
         try:
-            events = _query_events(account, time_min, time_max)
+            events = _query_account(config, account, time_min, time_max)
         except Exception as e:
             logger.warning(f'Calendar query failed for account "{account}": {e}')
             continue
@@ -268,15 +288,17 @@ def _find_event(anchor, config):
 def upcoming_events(config, within_minutes):
     '''Return non-declined, non-ignored events starting within [now, now + within_minutes].
 
-    Raises on hard failure so the scheduler can surface it; sorted by start time.'''
+    Covers every account, whatever its source. Raises on a hard Google failure so the
+    scheduler can surface it; an `apple` account that lacks Calendar access contributes
+    no events instead. Sorted by start time.'''
     now = datetime.now().astimezone()
     time_max = now + timedelta(minutes=within_minutes)
     logger.debug(f'Querying upcoming events between {now} and {time_max} for accounts: {config.calendars}')
 
     results = []
     for account in config.calendars:
-        raw_events = _query_events(account, now, time_max)
-        logger.debug(f'Account "{account}": {len(raw_events)} raw event(s) from the API')
+        raw_events = _query_account(config, account, now, time_max)
+        logger.debug(f'Account "{account}": {len(raw_events)} raw event(s) from its source')
         for event in _eligible_events(raw_events, config):
             results.append(_extract_event(event, account, config.max_attendees))
 
@@ -285,7 +307,8 @@ def upcoming_events(config, within_minutes):
 
 
 def past_events(config, lookback_hours):
-    '''Return occurrences whose end time is within [now - lookback_hours, now], all accounts.
+    '''Return occurrences whose end time is within [now - lookback_hours, now], across all
+    `google` accounts (`apple` accounts are skipped: EventKit exposes no attachments).
 
     Applies ignore-slug filtering but not decline filtering — a declined event may still
     have a real transcript/Gemini-notes doc attached, so it stays a candidate here. A
@@ -297,6 +320,9 @@ def past_events(config, lookback_hours):
 
     results = []
     for account in config.calendars:
+        if _is_apple(config, account):
+            logger.debug(f'Past-events lookup skips apple account "{account}" (no attachments in EventKit)')
+            continue
         try:
             raw_events = _query_events(account, time_min, now)
         except Exception as e:

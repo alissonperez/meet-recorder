@@ -110,6 +110,65 @@ autorecord:
     assert config.autorecord.max_meeting_age_minutes == 30
 
 
+def test_calendar_account_source_defaults_to_google(tmp_path):
+    config_path = tmp_path / 'config.yaml'
+    config_path.write_text(VALID_CONFIG + '''
+calendars:
+  - name: personal
+''')
+
+    config = load_config(str(config_path))
+
+    account = config.calendar_accounts['personal']
+    assert account.source == 'google'
+    assert account.apple_calendars == []
+
+
+def test_calendar_accounts_mixed_sources(tmp_path):
+    config_path = tmp_path / 'config.yaml'
+    config_path.write_text(VALID_CONFIG + '''
+calendars:
+  - name: personal
+    source: google
+  - name: work
+    source: apple
+    apple_calendars:
+      - me@work.example.com
+''')
+
+    config = load_config(str(config_path))
+
+    assert config.calendars == ['personal', 'work']
+    assert config.calendar_accounts['personal'].source == 'google'
+    assert config.calendar_accounts['work'].source == 'apple'
+    assert config.calendar_accounts['work'].apple_calendars == ['me@work.example.com']
+
+
+@pytest.mark.parametrize('extra', ['', '    apple_calendars: []\n'])
+def test_apple_account_requires_apple_calendars(tmp_path, extra):
+    config_path = tmp_path / 'config.yaml'
+    config_path.write_text(VALID_CONFIG + '''
+calendars:
+  - name: work
+    source: apple
+''' + extra)
+
+    with pytest.raises(ConfigError, match='"work".*apple_calendars'):
+        load_config(str(config_path))
+
+
+def test_calendar_account_unknown_source(tmp_path):
+    config_path = tmp_path / 'config.yaml'
+    config_path.write_text(VALID_CONFIG + '''
+calendars:
+  - name: work
+    source: outlook
+''')
+
+    with pytest.raises(ConfigError, match='"work".*unsupported source "outlook"'):
+        load_config(str(config_path))
+
+
 def test_autorecord_check_and_max_age_defaults(tmp_path):
     config_path = tmp_path / 'config.yaml'
     config_path.write_text(VALID_CONFIG + '''

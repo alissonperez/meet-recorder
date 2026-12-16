@@ -42,7 +42,7 @@ Markdown transcripts and LLM-generated summaries, optionally enriched with your 
   (re-run the pipeline on any existing `.wav`), `meet_transcripts` (ingest Meet transcripts from
   calendar events), `ingest_transcript` (ingest a standalone Google Doc transcript, e.g. a meeting
   you didn't attend), `folder_ingest` (ingest `.txt`/`.md` files from configured directories),
-  `calendar_auth`, and `recover` — see `poetry run python main.py --help`.
+  `calendar_auth`, `calendar_apple_setup`, and `recover` — see `poetry run python main.py --help`.
 
 ## Requirements
 
@@ -309,6 +309,10 @@ meet-recorder can optionally connect to Google Calendar for three things:
 The whole feature is **opt-in**. With no `calendars:` list in `config.yaml`, the app behaves
 exactly as documented above: an LLM-generated title, no enrichment, and no calendar polling.
 
+Each account is read either through the Google Calendar API (the default, set up below) or, when
+its Workspace domain blocks third-party OAuth apps, from macOS Calendar.app — see
+[Apple Calendar source](#apple-calendar-source). Both kinds can be mixed in one config.
+
 ### Setup
 
 1. **Create a Google Cloud OAuth client.** In the [Google Cloud Console](https://console.cloud.google.com/),
@@ -342,6 +346,48 @@ in `.env`** — `.env` only holds `OPENROUTER_API_KEY`. The requested scopes are
 > existed keep working for calendar features but **cannot export Drive docs** — re-run
 > `calendar_auth --account {name}` once per account to grant it. Until then, transcript ingestion
 > fails non-fatally with a message telling you to re-authorize.
+
+### Apple Calendar source
+
+For an account that Calendar.app already syncs but that can't be authorized through Google OAuth
+(e.g. a Workspace domain that blocks third-party apps), set `source: apple`. Events are read
+locally through EventKit — no credentials or token files. They get the same enrichment and
+meeting prompt as Google accounts; only [Meet transcript ingestion](#meet-transcript-ingestion)
+skips them, because EventKit exposes no event attachments.
+
+1. **Grant Calendar access and list calendar titles** — run this from the same context the app
+   runs in (Terminal for CLI use; see the launchd note below):
+
+   ```
+   $ poetry run python main.py calendar_apple_setup
+   ```
+
+   The first run shows the macOS Calendar permission prompt. On success it prints every visible
+   calendar as `[source] "title"`, grouped by account; a Google account's primary calendar is
+   titled with its email address. If access is denied it exits non-zero and tells you where to
+   re-enable it (**System Settings → Privacy & Security → Calendars**).
+2. **Add the account to `config.yaml`**, listing the exact titles to read:
+
+   ```yaml
+   calendars:
+     - name: personal            # source: google (default)
+     - name: work
+       source: apple
+       apple_calendars:
+         - me@work.example.com
+   ```
+
+Permission notes:
+
+- The grant belongs to the process that asks: Terminal.app from a terminal, but the resolved
+  Python binary (e.g. `~/.pyenv/versions/3.14.x/bin/python3.14`) when the menu bar app runs
+  [under launchd](#autostart-at-login-launchd). Upgrading Python changes that path and needs a
+  new grant.
+- Lookups never wait more than ~60 s for the prompt. If nobody answers it (e.g. at login), the
+  `apple` account is skipped for that lookup with a warning and retried on the next one; other
+  accounts and recording keep working.
+- The grant is broad: any script run by that same Python binary outside a terminal also gets
+  full Calendar access. Revoke it in System Settings → Privacy & Security → Calendars.
 
 ### Reactive enrichment
 
