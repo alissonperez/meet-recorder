@@ -190,3 +190,27 @@ def test_handler_calendar_apple_setup_exits_nonzero_when_denied(monkeypatch, cap
     errors = ' '.join(str(c.args[0]) for c in logger.error.call_args_list)
     assert 'denied' in errors
     assert 'System Settings > Privacy & Security > Calendars' in errors
+
+
+@pytest.mark.parametrize('module, command', [
+    ('meet_ingest', 'handler_meet_transcripts'), ('folder_ingest', 'handler_folder_ingest'),
+])
+@pytest.mark.parametrize('reason, description', [
+    (handlers.transcriber.INVALID_KEY, 'API key invalid'),
+    (handlers.transcriber.INSUFFICIENT_CREDITS, 'insufficient credits'),
+    (handlers.transcriber.SPENDING_LIMIT, 'spending limit'),
+])
+def test_ingestion_commands_report_account_failures_and_exit_nonzero(
+    monkeypatch, module, command, reason, description,
+):
+    monkeypatch.setattr(handlers, 'load_config', Mock(return_value=Mock()))
+    monkeypatch.setattr(
+        getattr(handlers, module), 'ingest_once',
+        Mock(side_effect=handlers.transcriber.AccountError('rejected', reason)),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        getattr(handlers, command)()
+
+    assert exc_info.value.code == 1
+    assert description in handlers.logger.error.call_args.args[0]

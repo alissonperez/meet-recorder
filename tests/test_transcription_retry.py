@@ -1,11 +1,12 @@
 import json
+import threading
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 
 from meet_recorder import config as config_module
-from meet_recorder import ledger, transcription_retry
+from meet_recorder import ledger, transcriber, transcription_retry
 
 
 @pytest.fixture(autouse=True)
@@ -116,3 +117,59 @@ def test_retention_outlives_the_full_retry_span():
     # window (the app quit over a weekend) cannot prune a still-live entry.
     assert transcription_retry._ledger(_config(max_retries=72)).retention_days == 4
     assert transcription_retry._ledger(_config(max_retries=1)).retention_days == 2
+
+
+def test_invalid_key_failure_is_due_at_the_next_scan(wav):
+    config = _config()
+
+    entry = transcription_retry.defer_account_failure(wav, config, transcriber.INVALID_KEY)
+
+    assert entry == ledger.LedgerEntry('deferred', 0)
+    assert transcription_retry.due_paths(config) == [wav]
+
+
+@pytest.mark.parametrize('reason', [transcriber.INSUFFICIENT_CREDITS, transcriber.SPENDING_LIMIT])
+def test_other_account_failures_keep_the_hourly_interval(wav, _ledger_dir, reason):
+    config = _config()
+
+    entry = transcription_retry.defer_account_failure(wav, config, reason)
+
+    assert entry == ledger.LedgerEntry('deferred', 0)
+    assert transcription_retry.due_paths(config) == []
+
+    _age_last_attempt(_ledger_dir, wav, hours=1)
+
+    assert transcription_retry.due_paths(config) == [wav]
+
+
+@pytest.mark.parametrize('reason', [
+    transcriber.INVALID_KEY, transcriber.INSUFFICIENT_CREDITS, transcriber.SPENDING_LIMIT,
+])
+def test_account_failures_never_abandon_a_recording(wav, reason):
+    config = _config(max_retries=3)
+    transcription_retry.defer(wav, config)
+
+    for _ in range(10):
+        entry = transcription_retry.defer_account_failure(wav, config, reason)
+
+    assert entry == ledger.LedgerEntry('deferred', 1)
+
+
+def test_concurrent_failures_are_all_recorded(tmp_path, _ledger_dir):
+    config = _config()
+    paths = [str(tmp_path / f'rec-{i}.wav') for i in range(8)]
+    for path in paths:
+        (tmp_path / path).write_bytes(b'')
+    barrier = threading.Barrier(len(paths))
+
+    def fail(path):
+        barrier.wait()
+        transcription_retry.defer_account_failure(path, config, transcriber.INVALID_KEY)
+
+    threads = [threading.Thread(target=fail, args=(path,)) for path in paths]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sorted(_ledger_file(_ledger_dir)) == paths

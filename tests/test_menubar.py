@@ -1,3 +1,5 @@
+import os
+import shlex
 import threading
 import time
 from datetime import datetime, timedelta
@@ -68,6 +70,15 @@ class _SyncThreadingModule:
 
     def __getattr__(self, name):
         return getattr(threading, name)
+
+
+@pytest.fixture(autouse=True)
+def notifier(monkeypatch):
+    '''Never show real notifications, nor read the developer's own `.env`.'''
+    stub = SimpleNamespace(send=MagicMock(), remove=MagicMock())
+    monkeypatch.setattr(menubar_module, 'notifier', stub)
+    monkeypatch.setattr(menubar_module, '_env_path', lambda: '')
+    return stub
 
 
 def _run_start_synchronously(monkeypatch):
@@ -1049,6 +1060,345 @@ def test_scan_survives_an_unreadable_ledger(app, retry):
     app._run_transcription_retry_scan(sender=MagicMock())
 
     app._notify.assert_not_called()
+
+
+# --- Notification delivery ----------------------------------------------------
+
+@pytest.fixture
+def real_notify(app):
+    '''Undo the `app` fixture's _notify stub, to exercise the real method.'''
+    del app._notify
+    return app._notify
+
+
+def test_notify_goes_through_the_notifier(real_notify, notifier):
+    real_notify('Sub', 'Body')
+
+    notifier.send.assert_called_once_with('Meet Recorder', 'Sub', 'Body')
+
+
+def test_slow_notifier_does_not_block_the_caller(real_notify, notifier, monkeypatch):
+    monkeypatch.setattr(menubar_module, 'threading', threading)
+    release = threading.Event()
+    finished = threading.Event()
+
+    def slow_send(*args):
+        release.wait(timeout=5)
+        finished.set()
+
+    notifier.send.side_effect = slow_send
+
+    real_notify('Sub', 'Body')
+
+    assert not finished.is_set()
+    release.set()
+    assert finished.wait(timeout=5)
+
+
+# --- Account-failure episode --------------------------------------------------
+
+INVALID_KEY = menubar_module.transcriber.INVALID_KEY
+INSUFFICIENT_CREDITS = menubar_module.transcriber.INSUFFICIENT_CREDITS
+SPENDING_LIMIT = menubar_module.transcriber.SPENDING_LIMIT
+
+
+def _account_error(reason=INVALID_KEY):
+    return menubar_module.transcriber.AccountError('rejected', reason)
+
+
+@pytest.fixture
+def defer_account(retry, monkeypatch):
+    stub = MagicMock(return_value=menubar_module.transcription_retry.ledger.LedgerEntry('deferred', 0))
+    monkeypatch.setattr(menubar_module.transcription_retry, 'defer_account_failure', stub)
+    return stub
+
+
+@pytest.fixture
+def env_file(monkeypatch, tmp_path):
+    path = tmp_path / 'my project' / '.env'
+    path.parent.mkdir()
+    path.write_text('OPENROUTER_API_KEY=new-key\nRECORDINGS_DIR=/changed\n')
+    monkeypatch.setattr(menubar_module, '_env_path', lambda: str(path) if path.exists() else '')
+    monkeypatch.setenv('OPENROUTER_API_KEY', 'old-key')
+    monkeypatch.setenv('RECORDINGS_DIR', '/original')
+    return path
+
+
+def test_reload_picks_up_a_changed_key_and_nothing_else(env_file):
+    menubar_module._reload_api_key()
+
+    assert os.environ['OPENROUTER_API_KEY'] == 'new-key'
+    assert os.environ['RECORDINGS_DIR'] == '/original'
+
+
+@pytest.mark.parametrize('content', [None, '', 'OPENROUTER_API_KEY=\n', 'OPENROUTER_API_KEY\n', b'\xff\xfe'])
+def test_reload_keeps_the_key_without_a_usable_value(env_file, content):
+    if content is None:
+        env_file.unlink()
+    elif isinstance(content, bytes):
+        env_file.write_bytes(content)
+    else:
+        env_file.write_text(content)
+
+    menubar_module._reload_api_key()
+
+    assert os.environ['OPENROUTER_API_KEY'] == 'old-key'
+
+
+def test_reload_keeps_the_key_when_the_file_is_unreadable(env_file, monkeypatch):
+    monkeypatch.setattr(menubar_module, 'dotenv_values', MagicMock(side_effect=PermissionError('denied')))
+
+    menubar_module._reload_api_key()
+
+    assert os.environ['OPENROUTER_API_KEY'] == 'old-key'
+
+
+def test_transcription_runs_with_the_reloaded_key(app, retry, env_file, monkeypatch):
+    seen = []
+    monkeypatch.setattr(menubar_module.asyncio, 'run', lambda _: seen.append(os.environ['OPENROUTER_API_KEY']))
+
+    app._transcribe_recording(retry.wav)
+
+    assert seen == ['new-key']
+
+
+@pytest.mark.parametrize('module, run', [
+    ('meet_ingest', '_ingest_in_background'), ('folder_ingest', '_folder_ingest_in_background'),
+])
+def test_ingestion_runs_with_the_reloaded_key(app, env_file, monkeypatch, module, run):
+    seen = []
+    monkeypatch.setattr(
+        getattr(menubar_module, module), 'ingest_once',
+        lambda *a, **k: seen.append(os.environ['OPENROUTER_API_KEY']) or [],
+    )
+
+    getattr(app, run)()
+
+    assert seen == ['new-key']
+
+
+def test_account_failure_defers_uncounted_and_shows_only_its_own_notification(
+    app, retry, defer_account, notifier, monkeypatch,
+):
+    _fail_transcription(monkeypatch, _account_error())
+
+    app._transcribe_recording(retry.wav)
+
+    defer_account.assert_called_once_with(retry.wav, app.config, INVALID_KEY)
+    retry.defer.assert_not_called()
+    app._notify.assert_not_called()
+    notifier.send.assert_called_once()
+
+
+@pytest.mark.parametrize('module, run, counter', [
+    ('meet_ingest', '_ingest_in_background', '_meet_poll_failures'),
+    ('folder_ingest', '_folder_ingest_in_background', '_folder_poll_failures'),
+])
+def test_ingestion_account_failure_opens_the_episode_only(app, notifier, monkeypatch, module, run, counter):
+    monkeypatch.setattr(
+        getattr(menubar_module, module), 'ingest_once', MagicMock(side_effect=_account_error()),
+    )
+
+    for _ in range(5):
+        getattr(app, run)()
+
+    assert app._account_failure == INVALID_KEY
+    assert getattr(app, counter) == 0
+    assert app.active_transcriptions == 0
+    app._notify.assert_not_called()
+    notifier.send.assert_called_once()
+
+
+@pytest.mark.parametrize('module, run', [
+    ('meet_ingest', '_ingest_in_background'), ('folder_ingest', '_folder_ingest_in_background'),
+])
+def test_only_an_ingestion_run_with_results_closes_the_episode(app, monkeypatch, module, run):
+    ingest = MagicMock(return_value=[])
+    monkeypatch.setattr(getattr(menubar_module, module), 'ingest_once', ingest)
+    app._open_account_failure(INVALID_KEY)
+
+    getattr(app, run)()
+    assert app._account_failure == INVALID_KEY
+
+    ingest.return_value = [{'transcript_path': 't.md', 'summary_path': 's.md'}]
+    getattr(app, run)()
+    assert app._account_failure is None
+
+
+def test_concurrent_account_failures_notify_once(app, notifier, monkeypatch):
+    monkeypatch.setattr(menubar_module, 'threading', threading)
+    barrier = threading.Barrier(8)
+    sent = threading.Event()
+    notifier.send.side_effect = lambda *a, **k: sent.set()
+
+    def fail():
+        barrier.wait()
+        app._open_account_failure(INVALID_KEY)
+
+    threads = [threading.Thread(target=fail) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sent.wait(timeout=5)
+    # Only one transition happened, so only one notification can ever have been requested.
+    assert app._account_failure_generation == 1
+    notifier.send.assert_called_once()
+
+
+def test_changed_reason_notifies_once_more_in_the_same_group(app, notifier):
+    for reason in (INVALID_KEY, INVALID_KEY, INSUFFICIENT_CREDITS, INSUFFICIENT_CREDITS):
+        app._open_account_failure(reason)
+
+    assert [call.args[1] for call in notifier.send.call_args_list] == [
+        menubar_module.ACCOUNT_FAILURE_TEXTS[reason].subtitle for reason in (INVALID_KEY, INSUFFICIENT_CREDITS)
+    ]
+    assert {call.kwargs['group'] for call in notifier.send.call_args_list} == {
+        menubar_module.ACCOUNT_NOTIFICATION_GROUP,
+    }
+
+
+def test_a_new_episode_notifies_again(app, retry, notifier):
+    app._open_account_failure(INVALID_KEY)
+    app._transcribe_recording(retry.wav)
+    assert app._account_failure is None
+
+    app._open_account_failure(INVALID_KEY)
+
+    assert notifier.send.call_count == 2
+
+
+def test_closing_the_episode_removes_the_notification(app, notifier):
+    app._close_account_failure()
+    notifier.remove.assert_not_called()
+
+    app._open_account_failure(INVALID_KEY)
+    app._close_account_failure()
+
+    notifier.remove.assert_called_once_with(menubar_module.ACCOUNT_NOTIFICATION_GROUP)
+
+
+def test_notification_delayed_past_recovery_is_not_shown(app, notifier, monkeypatch):
+    started = _capture_threads(monkeypatch)
+    app._open_account_failure(INVALID_KEY)
+    app._close_account_failure()
+
+    for sync in reversed(started):
+        sync()
+
+    notifier.send.assert_not_called()
+    notifier.remove.assert_called_once()
+
+
+def test_scan_probes_one_recording_during_an_episode_then_drains_normally(app, retry, monkeypatch):
+    limit = menubar_module.MAX_TRANSCRIPTION_RETRIES_PER_SCAN
+    retry.due_paths.return_value = [f'/tmp/rec-{i}.wav' for i in range(limit + 2)]
+    app._open_account_failure(INVALID_KEY)
+    started = _capture_threads(monkeypatch)
+
+    app._run_transcription_retry_scan(sender=MagicMock())
+    assert len(started) == 1
+
+    started.pop()()
+    assert app._account_failure is None
+    started.clear()
+
+    app._run_transcription_retry_scan(sender=MagicMock())
+    assert len(started) == limit
+
+
+@pytest.mark.parametrize('reason, expected', [
+    (INVALID_KEY, ('inválida ou expirada', 'OPENROUTER_API_KEY', '.env')),
+    (INSUFFICIENT_CREDITS, ('Créditos insuficientes', 'conta ou a chave', 'Adicione créditos')),
+    (SPENDING_LIMIT, ('Limite de gastos', 'Aumente o limite', 'renovação')),
+])
+def test_account_notification_states_reason_and_remedy(app, notifier, reason, expected):
+    app._open_account_failure(reason)
+
+    text = ' '.join(notifier.send.call_args.args)
+    for fragment in (*expected, 'OpenRouter', 'pendentes serão tentadas novamente'):
+        assert fragment in text
+
+
+def test_account_menu_item_follows_the_episode(app):
+    item = app.account_failure_item
+    assert item.hidden
+
+    app._open_account_failure(INVALID_KEY)
+    assert not item.hidden
+    assert 'Chave' in item.title
+
+    app._open_account_failure(SPENDING_LIMIT)
+    assert not item.hidden
+    assert 'Limite' in item.title
+
+    app._close_account_failure()
+    assert item.hidden
+
+
+def test_account_menu_item_updates_are_marshaled_to_the_main_thread(app, monkeypatch):
+    call_after = MagicMock()
+    monkeypatch.setattr(menubar_module.AppHelper, 'callAfter', call_after)
+
+    app._open_account_failure(INVALID_KEY)
+
+    assert app.account_failure_item.hidden
+    call_after.assert_called_once_with(app._refresh_account_failure_item)
+
+
+@pytest.fixture
+def opened(monkeypatch):
+    popen = MagicMock()
+    monkeypatch.setattr(menubar_module.subprocess, 'Popen', popen)
+    return popen
+
+
+def test_menu_item_opens_env_in_a_text_editor(app, env_file, opened):
+    app._open_account_failure(INVALID_KEY)
+
+    app.on_account_failure(None)
+
+    opened.assert_called_once_with(['/usr/bin/open', '-t', str(env_file)])
+
+
+def test_menu_item_explains_a_missing_env(app, opened):
+    app._open_account_failure(INVALID_KEY)
+
+    app.on_account_failure(None)
+
+    opened.assert_not_called()
+    app._show_alert.assert_called_once()
+
+
+@pytest.mark.parametrize('reason, url', [
+    (INSUFFICIENT_CREDITS, 'https://openrouter.ai/settings/credits'),
+    (SPENDING_LIMIT, 'https://openrouter.ai/settings/keys'),
+])
+def test_credit_and_limit_remedies_open_openrouter(app, opened, notifier, reason, url):
+    app._open_account_failure(reason)
+
+    app.on_account_failure(None)
+
+    opened.assert_called_once_with(['/usr/bin/open', url])
+    assert shlex.split(notifier.send.call_args.kwargs['click_command']) == ['/usr/bin/open', url]
+
+
+def test_notification_click_opens_env_with_the_path_quoted(app, env_file, notifier):
+    assert ' ' in str(env_file)
+
+    app._open_account_failure(INVALID_KEY)
+
+    command = notifier.send.call_args.kwargs['click_command']
+    assert shlex.split(command) == ['/usr/bin/open', '-t', str(env_file)]
+
+
+def test_notification_has_no_click_action_without_env(app, notifier):
+    app._open_account_failure(INVALID_KEY)
+
+    assert notifier.send.call_args.kwargs['click_command'] is None
+
+
 # --- Microphone-attention icon blink ------------------------------------------
 
 def test_blink_toggles_state_name_while_flag_is_set(app):

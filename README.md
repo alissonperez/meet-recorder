@@ -50,6 +50,8 @@ Markdown transcripts and LLM-generated summaries, optionally enriched with your 
   on ScreenCaptureKit.
 - Python 3.13.0 (in [`.python-version`](./.python-version)): Recommended to use [pyenv](https://github.com/pyenv/pyenv) to manage your python versions.
 - **Poetry**: See how to install poetry [here](https://python-poetry.org/docs/#installing-with-pipx).
+- **`terminal-notifier`** (optional, recommended for the menu bar app): `brew install terminal-notifier`.
+  See [Notifications](#notifications).
 
 ## How to setup
 
@@ -161,9 +163,29 @@ It uses the same capture logic as `python main.py record` (requires the
   (see [Transcription](#transcription) below); intermediate failures retry silently. The app
   keeps running and the original recording is left untouched, so it can still be reprocessed
   manually via the `transcribe` CLI command.
+- A native macOS notification and a **⚠️ menu item** when OpenRouter rejects the API key, or the
+  account runs out of credits or reaches a spending limit (see
+  [Account failures](#account-failures) below).
 
 The app runs attached to the terminal it was launched from (no `.app` bundle / Finder launch yet)
 and must be started manually each time — it does not launch at login.
+
+### Notifications
+
+Notifications are delivered through [`terminal-notifier`](https://github.com/julienXX/terminal-notifier)
+when it is installed, and through macOS's built-in `osascript` otherwise:
+
+```
+$ brew install terminal-notifier
+```
+
+With `osascript`, notifications appear as coming from "Script Editor", clicking one does nothing
+useful, and the account-failure notification isn't removed once the problem is solved.
+
+macOS asks for permission the first time each of them shows a notification. If none appears, allow
+**terminal-notifier** (or **Script Editor**) in System Settings > Notifications, and check that no
+Focus mode is active; `terminal-notifier -diagnose` reports what is blocking it. A notification that
+can't be delivered is only logged, and never interrupts a recording.
 
 ## Recording files
 
@@ -210,21 +232,51 @@ Transcription failures are retried in two layers:
 
 - **Immediate retries** apply everywhere, including the CLI: a transcription request that fails
   with a transient error (a timeout, a connection error, or an HTTP 429/5xx) is retried up to 3
-  times with a short backoff. Errors a retry can't fix — an invalid or missing API key, or any
-  other 4xx — skip the retries and fail straight away.
+  times with a short backoff. Errors a retry can't fix — an
+  [account failure](#account-failures), or any other 4xx — skip the retries and fail straight away.
 - **Deferred retries** apply **only in the menu bar app**, which is long-running enough to retry
   later. A transcription that still fails is queued in `~/.config/meet-recorder/pending_transcriptions.json`
   and retried once an hour, both for recordings stopped normally and for crash-recovered ones.
   Nothing is shown while retries continue; the failure notification fires exactly once, when
-  `transcription_max_retries` attempts are spent. Deleting the source `.wav` ends its retry loop.
+  `transcription_max_retries` attempts are spent. Account failures are the exception: they notify
+  immediately and don't count as attempts. Deleting the source `.wav` ends its retry loop.
   A CLI run has no such process behind it, so a failed `transcribe` command stays terminal — the
   source `.wav` is untouched and the command can simply be re-run.
+
+### Account failures
+
+Some failures affect every request rather than one recording. The menu bar app reports them right
+away, with one notification and a ⚠️ menu item that stays until a request succeeds again. Clicking
+either opens the remedy (the notification only with `terminal-notifier`):
+
+| Reason | Detected from | Remedy opened | Pending recordings are retried |
+|---|---|---|---|
+| Invalid, expired, or missing key | HTTP 401, or no `OPENROUTER_API_KEY` | `.env` | at every scan (5 minutes) |
+| Insufficient credits | HTTP 402 | OpenRouter credits page | hourly |
+| Spending limit reached | HTTP 403 naming a key, workspace, or guardrail budget | OpenRouter keys page | hourly |
+
+- These failures never use up `transcription_max_retries`, so a recording isn't abandoned however
+  long the problem lasts. While it lasts, each scan retries a single recording.
+- **No restart is needed.** The app re-reads `OPENROUTER_API_KEY` from `.env` before every
+  background run, so saving a new key is enough. After adding credits or raising a limit, a
+  recording can wait up to about an hour: a run can pay for a transcription and then fail at the
+  summary, so retrying more often would keep paying for discarded work.
+- Folder and Meet ingestion stop their run on an account failure, without counting an attempt
+  against any file or meeting, and try again on the next poll. The `folder_ingest` and
+  `meet_transcripts` commands report the reason and exit with a non-zero status.
+- **Meet look-back limitation:** Meet transcripts are only searched within
+  `meet_transcripts.lookback_hours`. If the problem lasts longer than that, meetings that left the
+  window are not ingested automatically.
+- A 403 for any other reason, such as moderation, concerns a single recording and is treated as an
+  ordinary failure. So is a 402 for OpenRouter's temporary in-flight budget.
 
 ### Requirements
 
 - **`ffmpeg`** must be installed and available on `PATH` (e.g. `brew install ffmpeg`).
 - **`OPENROUTER_API_KEY`** must be set in `.env` (see `.env.example`). This is the only secret
-  used by the transcription pipeline and is never read from `config.yaml`.
+  used by the transcription pipeline and is never read from `config.yaml`. In the menu bar app, a
+  non-empty value in `.env` takes precedence over a key exported in the shell; leave it empty or
+  absent to use the exported one.
 
 ### Configuration (`~/.config/meet-recorder/config.yaml`)
 
@@ -243,7 +295,7 @@ adjust it. All fields are required unless noted otherwise:
 | `summary_dir` | Directory where summary Markdown files are written, in `YYYY-MM` per-month subfolders. |
 | `chunk_duration` | *(optional, default `420`, i.e. 7 minutes)* Seconds per chunk; longer recordings are split into sequential, non-overlapping chunks before transcription. |
 | `base_url` | *(optional, default `https://openrouter.ai/api/v1`)* Base URL of the OpenAI-compatible API used for both transcription and chat completions. |
-| `transcription_max_retries` | *(optional, default `72`)* How many attempts a failed transcription gets before it is abandoned and the failure notification fires. Menu bar app only; at the fixed hourly retry interval the default spans roughly 3 days. |
+| `transcription_max_retries` | *(optional, default `72`)* How many attempts a failed transcription gets before it is abandoned and the failure notification fires. Menu bar app only; at the fixed hourly retry interval the default spans roughly 3 days. [Account failures](#account-failures) don't count. |
 | `transcription_fallback_model` | *(optional, no default)* Model id used for a chunk when `transcription_model` keeps failing with a retryable error (timeout, network error, HTTP 429/5xx) after its immediate retries — e.g. when OpenRouter reports `Provider returned 429` because the upstream provider is rate-limiting. The fallback gets its own immediate retries. Non-retryable errors (401, 400, …) never fall back. Diarization only applies if the fallback model also supports it. |
 | `transcription_diarization` | *(optional, default `false`)* Tag each transcript line with `Speaker N:`. Only takes effect when `transcription_model` is one meet-recorder knows how to request diarization for (currently just `microsoft/mai-transcribe-2`, via its Azure backend on OpenRouter) — for any other model it's a no-op and a warning is logged. If enabled, update `summary_prompt` too — the default instructs the summary model not to attribute speech to people. |
 
@@ -579,7 +631,9 @@ How it works:
 - **Failures:** a file that can't be read as UTF-8 text, is empty, or fails anywhere in the
   pipeline stays where it is and is retried on a **fixed hourly interval**, independent of
   `poll_interval_minutes` — a 5-minute poll interval still retries a failing file at most once an
-  hour. After `max_attempts` it's moved into `failed/`. Retry state lives in
+  hour. After `max_attempts` it's moved into `failed/`. An
+  [account failure](#account-failures) stops the run instead and isn't counted against any file.
+  Retry state lives in
   `~/.config/meet-recorder/processed_folder_ingest.json`; successfully ingested files are never
   written there.
 

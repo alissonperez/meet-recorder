@@ -226,3 +226,30 @@ def test_per_occurrence_non_access_error_does_not_abort_batch(monkeypatch):
     written = meet_ingest.ingest_once(_config())
 
     assert len(written) == 1
+
+
+def test_account_failure_stops_the_run_without_touching_the_ledger(monkeypatch, _wiring):
+    transcriber = meet_ingest.transcriber
+    monkeypatch.setattr(
+        meet_ingest.calendar, 'past_events', lambda config, hours: [_event('first'), _event('second')],
+    )
+    monkeypatch.setattr(
+        meet_ingest.calendar, 'attachments_for_occurrence', lambda event: OccurrenceAttachments(['t'], None),
+    )
+    monkeypatch.setattr(meet_ingest.drive, 'export_doc_markdown', lambda account, doc_id: 'body')
+    record = Mock()
+    monkeypatch.setattr(meet_ingest.ledger.MEET_LEDGER, 'record_failure', record)
+    write = Mock(side_effect=transcriber.AccountError('rejected', transcriber.INVALID_KEY))
+    monkeypatch.setattr(transcriber, 'write_meet_output', write)
+
+    with pytest.raises(transcriber.AccountError):
+        meet_ingest.ingest_once(_config())
+
+    write.assert_called_once()
+    record.assert_not_called()
+    _wiring.mark_done.assert_not_called()
+
+    # The next run, with a working key, ingests both normally.
+    write.side_effect = None
+    write.return_value = {'transcript_path': 't.md', 'summary_path': 's.md'}
+    assert len(meet_ingest.ingest_once(_config())) == 2

@@ -110,7 +110,8 @@ def ingest_once(config, on_failure=None):
     Returns the list of {transcript_path, summary_path} dicts written this run. A per-file
     failure (undecodable/empty file, or any pipeline error) is recorded in the retry ledger
     and does not abort the batch; on_failure(path, error) is invoked once, when the file is
-    abandoned and moved into `failed/`.'''
+    abandoned and moved into `failed/`. An account failure stops the whole run (raised as
+    transcriber.AccountError) without counting an attempt against any file.'''
     failures = _ledger(config)
     written = []
 
@@ -123,6 +124,9 @@ def ingest_once(config, on_failure=None):
             logger.info(f'Folder ingest: processing {path}')
             try:
                 result = _process_file(path, config)
+            except transcriber.AccountError:
+                # Hits every file at once: stop the run, penalize no one.
+                raise
             except Exception as e:
                 _handle_failure(path, e, config, failures, on_failure)
                 continue

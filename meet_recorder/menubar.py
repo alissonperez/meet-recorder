@@ -1,15 +1,21 @@
 import asyncio
 import logging
 import os
+import shlex
+import subprocess
 import threading
+from collections import namedtuple
 from datetime import datetime
 
 import rumps
 from AppKit import NSAlert, NSApplication, NSImage, NSPopUpButton, NSStatusWindowLevel
+from dotenv import dotenv_values, find_dotenv
 from Foundation import NSMakeRect
 from PyObjCTools import AppHelper
 
-from meet_recorder import calendar, drive, folder_ingest, meet_ingest, recorder, transcriber, transcription_retry
+from meet_recorder import (
+    calendar, drive, folder_ingest, meet_ingest, notifier, recorder, transcriber, transcription_retry,
+)
 from meet_recorder.config import load_config
 
 logger = logging.getLogger(__name__)
@@ -37,6 +43,69 @@ MAX_TRANSCRIPTION_RETRIES_PER_SCAN = 3
 # Icon blink interval while the microphone needs attention (silent, or paused for a switch).
 MIC_ATTENTION_BLINK_INTERVAL_SECONDS = 0.6
 
+NOTIFICATION_TITLE = 'Meet Recorder'
+# One group for every reason, so a new reason replaces the previous banner.
+ACCOUNT_NOTIFICATION_GROUP = 'meet-recorder-account'
+# While the account is blocked every retry fails the same way, so one is enough to notice recovery.
+MAX_TRANSCRIPTION_RETRIES_DURING_ACCOUNT_FAILURE = 1
+
+# `url` is None when the remedy is editing `.env`.
+AccountFailureText = namedtuple('AccountFailureText', ['subtitle', 'message', 'menu_title', 'url'])
+ACCOUNT_FAILURE_TEXTS = {
+    transcriber.INVALID_KEY: AccountFailureText(
+        subtitle='Chave do OpenRouter inválida ou expirada',
+        message='Atualize OPENROUTER_API_KEY no .env. As transcrições pendentes serão tentadas novamente.',
+        menu_title='⚠️ Chave do OpenRouter inválida ou expirada: abrir .env',
+        url=None,
+    ),
+    transcriber.INSUFFICIENT_CREDITS: AccountFailureText(
+        subtitle='Créditos insuficientes no OpenRouter',
+        message=(
+            'A conta ou a chave não tem créditos suficientes. Adicione créditos; '
+            'as transcrições pendentes serão tentadas novamente.'
+        ),
+        menu_title='⚠️ Créditos insuficientes no OpenRouter: adicionar créditos',
+        url='https://openrouter.ai/settings/credits',
+    ),
+    transcriber.SPENDING_LIMIT: AccountFailureText(
+        subtitle='Limite de gastos do OpenRouter atingido',
+        message=(
+            'Aumente o limite ou aguarde sua renovação; '
+            'as transcrições pendentes serão tentadas novamente.'
+        ),
+        menu_title='⚠️ Limite de gastos do OpenRouter atingido: revisar limites',
+        url='https://openrouter.ai/settings/keys',
+    ),
+}
+
+
+def _env_path():
+    '''The `.env` that main.py loaded at startup, or an empty string when there is none.'''
+    return find_dotenv()
+
+
+def _reload_api_key():
+    '''Pick up a key corrected in `.env` while the app is running, leaving other settings alone.'''
+    path = _env_path()
+    if not path:
+        return
+    try:
+        api_key = dotenv_values(path).get('OPENROUTER_API_KEY')
+    except (OSError, ValueError) as e:
+        logger.warning(f'Could not read OPENROUTER_API_KEY from {path}: {e}')
+        return
+    if api_key:
+        os.environ['OPENROUTER_API_KEY'] = api_key
+
+
+def _account_remedy_command(reason):
+    '''The command that opens the remedy for an account failure, or None when `.env` is missing.'''
+    url = ACCOUNT_FAILURE_TEXTS[reason].url
+    if url is not None:
+        return ['/usr/bin/open', url]
+    path = _env_path()
+    return ['/usr/bin/open', '-t', path] if path else None
+
 
 class MenubarApp(rumps.App):
     def __init__(self):
@@ -54,6 +123,14 @@ class MenubarApp(rumps.App):
         self._recording_transition_in_progress = False
         self._recording_transition_generation = 0
 
+        # The open account-failure episode's reason, or None. The generation changes with it,
+        # so the notification can tell which transition it last reflected.
+        self._account_failure = None
+        self._account_failure_generation = 0
+        self._account_failure_lock = threading.Lock()
+        self._account_notification_generation = 0
+        self._account_notification_lock = threading.Lock()
+
         self._mic_attention_reasons = set()
         self._blink_phase = False
         self._blink_timer = rumps.Timer(self._on_blink_tick, MIC_ATTENTION_BLINK_INTERVAL_SECONDS)
@@ -62,6 +139,8 @@ class MenubarApp(rumps.App):
         self._icons = self._load_icons()
         self._refresh_icon()
 
+        self.account_failure_item = rumps.MenuItem('Falha na conta do OpenRouter', callback=self.on_account_failure)
+        self.account_failure_item.hide()
         self.start_item = rumps.MenuItem('Iniciar', callback=self.on_start)
         self.pause_item = rumps.MenuItem('Pausar', callback=None)
         self.stop_item = rumps.MenuItem('Parar', callback=None)
@@ -71,7 +150,7 @@ class MenubarApp(rumps.App):
         self.quit_item = rumps.MenuItem('Sair', callback=self.on_quit)
 
         self.menu = [
-            self.start_item, self.pause_item, self.stop_item, self.stop_no_transcribe_item, self.discard_item,
+            self.account_failure_item, self.start_item, self.pause_item, self.stop_item, self.stop_no_transcribe_item, self.discard_item,
             self.switch_mic_item, self.quit_item,
         ]
 
@@ -228,13 +307,19 @@ class MenubarApp(rumps.App):
         self._begin_transcription()
 
         try:
+            _reload_api_key()
             results = meet_ingest.ingest_once(self.config, on_access_error=self._on_meet_access_error)
             self._meet_poll_failures = 0
+            if results:
+                self._close_account_failure()
             for result in results:
                 logger.info(f'Meet transcript ingested: {result["transcript_path"]}')
         except drive.DriveScopeError as e:
             logger.error(str(e))
             self._show_alert_on_main(title='Reautorização necessária', message=str(e), ok='OK')
+        except transcriber.AccountError as e:
+            logger.error(f'Meet-transcript ingest stopped by an account failure: {e}')
+            self._open_account_failure(e.reason)
         except Exception as e:
             self._on_meet_poll_failure(e)
         finally:
@@ -289,10 +374,16 @@ class MenubarApp(rumps.App):
         self._begin_transcription()
 
         try:
+            _reload_api_key()
             results = folder_ingest.ingest_once(self.config, on_failure=self._on_folder_file_abandoned)
             self._folder_poll_failures = 0
+            if results:
+                self._close_account_failure()
             for result in results:
                 logger.info(f'Folder transcript ingested: {result["transcript_path"]}')
+        except transcriber.AccountError as e:
+            logger.error(f'Folder-transcript ingest stopped by an account failure: {e}')
+            self._open_account_failure(e.reason)
         except Exception as e:
             self._on_folder_poll_failure(e)
         finally:
@@ -339,13 +430,80 @@ class MenubarApp(rumps.App):
                 recorder.delete_orphan(orphan_dir)
 
     def _notify(self, subtitle, message):
-        # Notifications are best-effort: rumps.notification raises when the running
-        # environment lacks an Info.plist/CFBundleIdentifier (e.g. a bare venv), and
-        # a failed notification must never abort recording or the autorecord poll.
-        try:
-            rumps.notification(title='Meet Recorder', subtitle=subtitle, message=message)
-        except Exception as e:
-            logger.warning(f'Notification failed ({subtitle}: {message}): {e}')
+        # Best-effort and off-thread: a slow or failing notifier must never hold up the menu,
+        # a recording, or a poll.
+        threading.Thread(
+            target=notifier.send, args=(NOTIFICATION_TITLE, subtitle, message), daemon=True,
+        ).start()
+
+    def _open_account_failure(self, reason):
+        '''Open an account-failure episode, or change its reason; a repeated reason is a no-op.'''
+        self._set_account_failure(reason)
+
+    def _close_account_failure(self):
+        '''Close the open episode, if any: a request with the current key has just succeeded.'''
+        self._set_account_failure(None)
+
+    def _set_account_failure(self, reason):
+        # Several background threads can hit the same failure at once; only the one that
+        # changes the state updates the menu and the notification.
+        with self._account_failure_lock:
+            if reason == self._account_failure:
+                return
+            self._account_failure = reason
+            self._account_failure_generation += 1
+
+        logger.info('Account failure resolved' if reason is None else f'Account failure: {reason}')
+        AppHelper.callAfter(self._refresh_account_failure_item)
+        threading.Thread(target=self._sync_account_notification, daemon=True).start()
+
+    def _refresh_account_failure_item(self):
+        # Reads the current state rather than taking it as an argument, so refreshes queued
+        # out of order still converge. Main thread only.
+        reason = self._account_failure
+        if reason is not None:
+            self.account_failure_item.title = ACCOUNT_FAILURE_TEXTS[reason].menu_title
+        self.account_failure_item.hidden = reason is None
+
+    def _sync_account_notification(self):
+        '''Make the notification match the current episode.
+
+        Transitions close together run this in parallel threads, in any order. Each one
+        applies the latest state, and does nothing if another already has, so a banner can't
+        outlive its episode.'''
+        with self._account_notification_lock:
+            with self._account_failure_lock:
+                reason = self._account_failure
+                generation = self._account_failure_generation
+            if generation == self._account_notification_generation:
+                return
+            self._account_notification_generation = generation
+
+            if reason is None:
+                notifier.remove(ACCOUNT_NOTIFICATION_GROUP)
+                return
+
+            text = ACCOUNT_FAILURE_TEXTS[reason]
+            command = _account_remedy_command(reason)
+            notifier.send(
+                NOTIFICATION_TITLE, text.subtitle, text.message, group=ACCOUNT_NOTIFICATION_GROUP,
+                click_command=shlex.join(command) if command else None,
+            )
+
+    def on_account_failure(self, _):
+        reason = self._account_failure
+        if reason is None:
+            return
+
+        command = _account_remedy_command(reason)
+        if command is None:
+            self._show_alert(
+                title='Arquivo .env não encontrado',
+                message='Crie o arquivo .env na pasta do projeto com a variável OPENROUTER_API_KEY.',
+                ok='OK',
+            )
+            return
+        subprocess.Popen(command)
 
     def _autorecord_window_minutes(self):
         autorecord = self.config.autorecord
@@ -690,8 +848,10 @@ class MenubarApp(rumps.App):
 
         self._begin_transcription()
         try:
+            _reload_api_key()
             asyncio.run(transcriber.transcribe(path))
             logger.info(f'Transcription finished for {path}')
+            self._close_account_failure()
             if is_retry:
                 # Deliberately the pre-rename path: a successful run renames the recording to
                 # carry its title, but the ledger entry was created under the path this retry
@@ -704,11 +864,19 @@ class MenubarApp(rumps.App):
             self._release_transcription(path)
 
     def _defer_transcription(self, path, error):
-        '''Queue a failed transcription for a later retry, notifying only once it is abandoned.'''
+        '''Queue a failed transcription for a later retry, notifying only once it is abandoned.
+
+        An account failure is surfaced by its episode instead, and doesn't count as an attempt.'''
         logger.error(f'Transcription failed for {path}: {error}')
+        is_account_failure = isinstance(error, transcriber.AccountError)
+        if is_account_failure:
+            self._open_account_failure(error.reason)
 
         try:
-            entry = transcription_retry.defer(path, self.config)
+            if is_account_failure:
+                entry = transcription_retry.defer_account_failure(path, self.config, error.reason)
+            else:
+                entry = transcription_retry.defer(path, self.config)
         except Exception as e:
             # Without a ledger entry nothing will ever retry, so fail loudly as before.
             logger.error(f'Could not defer transcription for {path}: {e}')
@@ -719,7 +887,7 @@ class MenubarApp(rumps.App):
             logger.error(f'Giving up on {path} after {entry.attempts} attempt(s)')
             self._notify('Transcription failed', str(error))
         else:
-            logger.info(f'Transcription for {path} deferred after attempt {entry.attempts}; will retry')
+            logger.info(f'Transcription for {path} deferred ({entry.attempts} counted attempt(s)); will retry')
 
     def _claim_transcription(self, path):
         '''Reserve a recording for transcription; False when an attempt is already running.'''
@@ -742,7 +910,11 @@ class MenubarApp(rumps.App):
 
         # due_paths is ordered oldest deferral first, and every attempt bumps its ledger
         # timestamp, so a backlog drains oldest-first across scans without starving anyone.
-        paths = due[:MAX_TRANSCRIPTION_RETRIES_PER_SCAN]
+        limit = (
+            MAX_TRANSCRIPTION_RETRIES_PER_SCAN if self._account_failure is None
+            else MAX_TRANSCRIPTION_RETRIES_DURING_ACCOUNT_FAILURE
+        )
+        paths = due[:limit]
         if len(due) > len(paths):
             logger.info(
                 f'{len(due)} deferred transcriptions due; starting {len(paths)}, '
@@ -757,10 +929,9 @@ class MenubarApp(rumps.App):
             thread.start()
 
     def on_silence_warning(self, channel):
-        # recorder's silence monitor calls this from its own background thread; both branches
-        # below touch AppKit (the blink timer, the status bar icon), which - unlike the plain
-        # rumps.notification() call in _notify() - must run on the main thread. Marshal instead
-        # of executing inline, following the _show_alert_on_main pattern.
+        # recorder's silence monitor calls this from its own background thread, but the handler
+        # touches AppKit (the blink timer, the status bar icon), which must run on the main
+        # thread. Marshal instead of executing inline, following the _show_alert_on_main pattern.
         AppHelper.callAfter(self._handle_silence_warning, channel)
 
     def _handle_silence_warning(self, channel):
@@ -785,7 +956,7 @@ class MenubarApp(rumps.App):
 
     def on_sys_capture_interrupted(self, error):
         # Called from the recorder's restart-supervisor thread; marshal to the main thread
-        # like on_silence_warning, since _notify touches AppKit.
+        # like on_silence_warning.
         AppHelper.callAfter(self._handle_sys_capture_interrupted, error)
 
     def _handle_sys_capture_interrupted(self, error):

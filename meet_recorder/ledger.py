@@ -15,6 +15,12 @@ TERMINAL_STATUSES = ('done', 'abandoned')
 
 LedgerEntry = namedtuple('LedgerEntry', ['status', 'attempts'])
 
+# Serializes read-modify-write of the ledger files across the menubar threads. Shared by every
+# instance because callers build a Ledger per call: with a lock each, two recordings failing at
+# once would overwrite each other's entry. The CLI handlers are separate processes, an accepted
+# low-probability race.
+_LOCK = threading.Lock()
+
 
 def _now():
     return datetime.now().astimezone()
@@ -34,7 +40,8 @@ class Ledger:
 
     Each namespace is one JSON file in the config directory, keyed by an opaque
     string (a Meet event id, a recording's .wav path), storing the entry shape
-    ``{status, attempts, last_attempt}``. Retention and the deferred-retry
+    ``{status, attempts, last_attempt}``, plus an optional ``blocked: true`` that
+    exempts a deferred entry from the retry throttle. Retention and the deferred-retry
     throttle are per-namespace so unrelated callers can't disturb each other.
     '''
 
@@ -43,10 +50,6 @@ class Ledger:
         self.retention_days = retention_days
         self.retry_interval_hours = retry_interval_hours
         self.prune_missing_paths = prune_missing_paths
-        # Serializes read-modify-write of the ledger file: the CLI handler and the
-        # menubar threads can both touch it (an accepted low-probability
-        # cross-process race).
-        self._lock = threading.Lock()
 
     # --- Internals -----------------------------------------------------------
 
@@ -109,6 +112,8 @@ class Ledger:
     def _is_due(self, entry, now):
         if (entry or {}).get('status') != 'deferred':
             return False
+        if entry.get('blocked'):
+            return True
         last_attempt = _parse_dt(entry.get('last_attempt'))
         if last_attempt is None:
             return True
@@ -119,7 +124,7 @@ class Ledger:
     def get(self, key, now=None):
         '''Return the (status, attempts) entry for a key, or None.'''
         now = now or _now()
-        with self._lock:
+        with _LOCK:
             entry = self._load_and_prune(now).get(key)
         if entry is None:
             return None
@@ -128,7 +133,7 @@ class Ledger:
     def should_skip(self, key, now=None):
         '''True when a key is terminal (done/abandoned) or a throttled deferred.'''
         now = now or _now()
-        with self._lock:
+        with _LOCK:
             entry = self._load_and_prune(now).get(key)
 
         if entry is None:
@@ -140,16 +145,16 @@ class Ledger:
         return entry.get('status') == 'deferred' and not self._is_due(entry, now)
 
     def due_keys(self, now=None):
-        '''Return every deferred key whose retry interval has elapsed.'''
+        '''Return every deferred key that is blocked or whose retry interval has elapsed.'''
         now = now or _now()
-        with self._lock:
+        with _LOCK:
             entries = self._load_and_prune(now)
         return [key for key, entry in entries.items() if self._is_due(entry, now)]
 
     def mark_done(self, key, now=None):
         '''Record a key as successfully processed (terminal).'''
         now = now or _now()
-        with self._lock:
+        with _LOCK:
             entries = self._load_and_prune(now)
             existing = entries.get(key) or {}
             entries[key] = {
@@ -165,7 +170,7 @@ class Ledger:
         Returns the resulting LedgerEntry so callers can tell a first failure
         (attempts == 1) from a later retry, and deferred from abandoned.'''
         now = now or _now()
-        with self._lock:
+        with _LOCK:
             entries = self._load_and_prune(now)
             attempts = int((entries.get(key) or {}).get('attempts', 0)) + 1
             status = 'abandoned' if attempts >= max_retries else 'deferred'
@@ -177,6 +182,26 @@ class Ledger:
             self._write(entries)
 
         return LedgerEntry(status, attempts)
+
+    def record_uncounted_failure(self, key, blocked=False, now=None):
+        '''Defer a key after a failure that is not its own, leaving its attempt count unchanged.
+
+        `blocked` makes the entry due at every scan instead of after the retry interval. The
+        next failure or success rewrites the entry, so the flag only reflects the latest one.'''
+        now = now or _now()
+        with _LOCK:
+            entries = self._load_and_prune(now)
+            attempts = int((entries.get(key) or {}).get('attempts', 0))
+            entries[key] = {
+                'status': 'deferred',
+                'attempts': attempts,
+                'last_attempt': now.isoformat(),
+            }
+            if blocked:
+                entries[key]['blocked'] = True
+            self._write(entries)
+
+        return LedgerEntry('deferred', attempts)
 
 
 # Meet-transcript ingest namespace: 2-day retention, hourly deferred retry, and
