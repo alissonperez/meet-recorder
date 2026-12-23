@@ -13,6 +13,17 @@ from meet_recorder.tools import handler
 
 logger = logging.getLogger(__name__)
 
+ACCOUNT_FAILURE_DESCRIPTIONS = {
+    transcriber.INVALID_KEY: 'API key invalid, expired, or missing',
+    transcriber.INSUFFICIENT_CREDITS: 'insufficient credits',
+    transcriber.SPENDING_LIMIT: 'spending limit reached',
+}
+
+
+def _exit_on_account_failure(error):
+    logger.error(f'Ingestion stopped, {ACCOUNT_FAILURE_DESCRIPTIONS[error.reason]}: {error}')
+    raise SystemExit(1)
+
 
 @handler
 def handler_record(duration=30):
@@ -123,6 +134,8 @@ async def handler_meet_transcripts():
     except drive.DriveScopeError as e:
         logger.error(str(e))
         return
+    except transcriber.AccountError as e:
+        _exit_on_account_failure(e)
 
     if not results:
         logger.info('Nothing to ingest')
@@ -141,7 +154,11 @@ def handler_folder_ingest():
     ic('ingesting folder transcripts')
 
     config = load_config()
-    results = folder_ingest.ingest_once(config)
+
+    try:
+        results = folder_ingest.ingest_once(config)
+    except transcriber.AccountError as e:
+        _exit_on_account_failure(e)
 
     if not results:
         logger.info('Nothing to ingest')

@@ -271,3 +271,83 @@ def test_one_failing_file_does_not_block_the_next(inbox, ingest_text):
     assert written == [{'transcript_path': 't', 'summary_path': 's'}]
     assert (inbox / 'a.txt').exists()
     assert (inbox / 'processed' / 'b.txt').exists()
+
+
+def _account_error():
+    return folder_ingest.transcriber.AccountError('rejected', folder_ingest.transcriber.INVALID_KEY)
+
+
+def test_account_failure_stops_the_run_without_penalizing_files(inbox, ingest_text, _ledger_dir):
+    (inbox / 'a.txt').write_text('a')
+    (inbox / 'b.txt').write_text('b')
+    ingest_text.side_effect = _account_error()
+    on_failure = Mock()
+
+    with pytest.raises(folder_ingest.transcriber.AccountError):
+        folder_ingest.ingest_once(_config(inbox, max_attempts=1), on_failure=on_failure)
+
+    assert ingest_text.call_count == 1
+    assert sorted(p.name for p in inbox.iterdir()) == ['a.txt', 'b.txt']
+    assert _ledger_entries(_ledger_dir) == {}
+    on_failure.assert_not_called()
+
+
+def test_account_failure_keeps_an_existing_attempt_count(inbox, ingest_text, _ledger_dir):
+    source = inbox / 'a.txt'
+    source.write_text('a')
+    config = _config(inbox)
+    ingest_text.side_effect = RuntimeError('llm down')
+    folder_ingest.ingest_once(config)
+    _age_last_attempt(_ledger_dir, str(source), hours=2)
+    before = _ledger_entries(_ledger_dir)
+
+    ingest_text.side_effect = _account_error()
+    with pytest.raises(folder_ingest.transcriber.AccountError):
+        folder_ingest.ingest_once(config)
+
+    assert _ledger_entries(_ledger_dir) == before
+
+
+def test_file_is_ingested_right_after_the_account_recovers(inbox, ingest_text):
+    (inbox / 'a.txt').write_text('a')
+    config = _config(inbox)
+    ingest_text.side_effect = [_account_error(), {'transcript_path': 't', 'summary_path': 's'}]
+    with pytest.raises(folder_ingest.transcriber.AccountError):
+        folder_ingest.ingest_once(config)
+
+    assert len(folder_ingest.ingest_once(config)) == 1
+
+
+def test_moderation_403_is_counted_for_its_file_only(inbox, monkeypatch, tmp_path, _ledger_dir):
+    # The whole pipeline over a stubbed transport, so the 403 goes through the real classifier.
+    transcriber = folder_ingest.transcriber
+    monkeypatch.setenv('OPENROUTER_API_KEY', 'test-key')
+
+    def respond(request):
+        if 'blocked content' in request.content.decode():
+            return transcriber.httpx.Response(403, json={'error': {'code': 403, 'metadata': {'reasons': ['x']}}})
+        return transcriber.httpx.Response(200, json={
+            'id': '1', 'object': 'chat.completion', 'created': 0, 'model': 'm',
+            'choices': [{
+                'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': 'ok'},
+            }],
+        })
+
+    http_client = transcriber.httpx.Client(transport=transcriber.httpx.MockTransport(respond))
+    real_openai = transcriber.OpenAI
+    monkeypatch.setattr(transcriber, 'OpenAI', lambda **kwargs: real_openai(http_client=http_client, **kwargs))
+    config = _config(inbox)
+    config.base_url = 'https://api.test/v1'
+    config.summary_model = config.title_model = 'm'
+    config.summary_prompt = config.title_prompt = 'p'
+    config.transcript_dir = str(tmp_path / 'transcripts')
+    config.summary_dir = str(tmp_path / 'summaries')
+    blocked = inbox / 'a.txt'
+    blocked.write_text('blocked content')
+    (inbox / 'b.txt').write_text('fine')
+
+    assert len(folder_ingest.ingest_once(config)) == 1
+
+    entries = _ledger_entries(_ledger_dir)
+    assert list(entries) == [str(blocked)]
+    assert entries[str(blocked)]['attempts'] == 1

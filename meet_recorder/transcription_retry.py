@@ -10,7 +10,7 @@ scan (a CLI run exits before any retry could happen, so it keeps failing termina
 
 import math
 
-from meet_recorder import ledger
+from meet_recorder import ledger, transcriber
 from meet_recorder.config import DEFAULT_TRANSCRIPTION_MAX_RETRIES
 
 LEDGER_FILENAME = 'pending_transcriptions.json'
@@ -44,8 +44,18 @@ def defer(path, config):
     return _ledger(config).record_failure(path, _max_retries(config))
 
 
+def defer_account_failure(path, config, reason):
+    '''Record a transcription that failed because of the account, without counting an attempt.
+
+    An invalid key is rejected on the first request, so retrying at every scan costs nothing.
+    The other reasons keep the hourly interval: a run can pay for the transcription and only
+    then fail at the summary, and the next attempt pays for it again.'''
+    return _ledger(config).record_uncounted_failure(path, blocked=reason == transcriber.INVALID_KEY)
+
+
 def due_paths(config):
-    '''Return every deferred `.wav` path whose retry interval has elapsed.'''
+    '''Return every deferred `.wav` path that is due: its retry interval has elapsed, or its
+    latest failure was an invalid key.'''
     return _ledger(config).due_keys()
 
 

@@ -11,7 +11,7 @@ from datetime import datetime
 from html.parser import HTMLParser
 
 import httpx
-from openai import OpenAI
+from openai import APIStatusError, OpenAI
 from meet_recorder import calendar, drive, naming
 from meet_recorder.config import load_config
 
@@ -34,6 +34,17 @@ ERROR_BODY_MAX_LENGTH = 500
 FILENAME_TIMESTAMP_FORMAT = naming.RECORDING_TIMESTAMP_FORMAT
 MONTH_FORMAT = '%Y-%m'
 
+# Reasons for an AccountError.
+INVALID_KEY = 'invalid_key'
+INSUFFICIENT_CREDITS = 'insufficient_credits'
+SPENDING_LIMIT = 'spending_limit'
+
+# OpenRouter's `error.metadata.limit_source` values. A 402 for the in-flight budget clears by
+# itself; a 403 is about the account only when it names one of the spending limits, as opposed
+# to e.g. moderation, which blocks a single recording.
+IN_FLIGHT_LIMIT_SOURCE = 'openrouter_in_flight_budget'
+SPENDING_LIMIT_SOURCES = ('openrouter_key_limit', 'openrouter_workspace_budget', 'openrouter_guardrail_budget')
+
 
 class TranscriptionError(Exception):
     def __init__(self, message, retryable=False):
@@ -43,10 +54,44 @@ class TranscriptionError(Exception):
         self.retryable = retryable
 
 
+class AccountError(TranscriptionError):
+    '''A failure that affects every request made with the key, not one recording.
+
+    `reason` is INVALID_KEY, INSUFFICIENT_CREDITS, or SPENDING_LIMIT.'''
+
+    def __init__(self, message, reason):
+        super().__init__(message)
+        self.reason = reason
+
+
+def _limit_source(response):
+    '''The `error.metadata.limit_source` of an error response, or None for any other body.'''
+    try:
+        value = response.json()
+    except ValueError:
+        return None
+    for key in ('error', 'metadata', 'limit_source'):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+    return value
+
+
+def _account_failure_reason(response):
+    '''The AccountError reason for an error response, or None for an ordinary failure.'''
+    if response.status_code == 401:
+        return INVALID_KEY
+    if response.status_code == 402 and _limit_source(response) != IN_FLIGHT_LIMIT_SOURCE:
+        return INSUFFICIENT_CREDITS
+    if response.status_code == 403 and _limit_source(response) in SPENDING_LIMIT_SOURCES:
+        return SPENDING_LIMIT
+    return None
+
+
 def _api_key():
     api_key = os.environ.get('OPENROUTER_API_KEY')
     if not api_key:
-        raise TranscriptionError('OPENROUTER_API_KEY is not set (add it to .env)')
+        raise AccountError('OPENROUTER_API_KEY is not set (add it to .env)', INVALID_KEY)
     return api_key
 
 
@@ -152,6 +197,9 @@ def _post_with_retry(url, payload, headers):
             response.raise_for_status()
             return response
         except httpx.HTTPError as e:
+            reason = _account_failure_reason(e.response) if isinstance(e, httpx.HTTPStatusError) else None
+            if reason is not None:
+                raise AccountError(f'Transcription request failed: {_describe_error(e)}', reason)
             retryable = _is_retryable(e)
             if not retryable or attempt == TRANSCRIPTION_MAX_ATTEMPTS:
                 raise TranscriptionError(
@@ -243,7 +291,7 @@ def _transcribe_chunk_with_model(chunk_path, model, config, event=None):
         payload['prompt'] = prompt
 
     url = f'{config.base_url.rstrip("/")}/audio/transcriptions'
-    # A missing API key raises TranscriptionError here, before any request is made,
+    # A missing API key raises AccountError here, before any request is made,
     # so it never consumes a retry attempt.
     headers = {'Authorization': f'Bearer {_api_key()}', 'Content-Type': 'application/json'}
 
@@ -291,7 +339,11 @@ def _chat_completion(model, system_prompt, user_content, config):
             ],
         )
     except Exception as e:
-        raise TranscriptionError(f'Chat completion request failed: {e}')
+        message = f'Chat completion request failed: {e}'
+        reason = _account_failure_reason(e.response) if isinstance(e, APIStatusError) else None
+        if reason is not None:
+            raise AccountError(message, reason)
+        raise TranscriptionError(message)
 
     return response.choices[0].message.content.strip()
 

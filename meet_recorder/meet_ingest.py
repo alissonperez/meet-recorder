@@ -50,10 +50,11 @@ def ingest_once(config, on_access_error=None):
     '''Ingest Meet transcripts for eligible past occurrences once over the look-back window.
 
     Returns the list of {transcript_path, summary_path} dicts written this run. A request-level
-    missing-scope error aborts the whole run (raised as drive.DriveScopeError) without counting
-    an attempt against any occurrence. A per-file access error defers that occurrence (throttled
-    hourly retry, abandoned after max_access_retries) and invokes on_access_error(event) once —
-    on the first failure only. Other per-occurrence errors are logged and do not abort the batch.'''
+    missing-scope error (drive.DriveScopeError) or an account failure (transcriber.AccountError)
+    aborts the whole run without counting an attempt against any occurrence. A per-file access
+    error defers that occurrence (throttled hourly retry, abandoned after max_access_retries) and
+    invokes on_access_error(event) once — on the first failure only. Other per-occurrence errors
+    are logged and do not abort the batch.'''
     events = calendar.past_events(config, config.meet_transcripts.lookback_hours)
     logger.debug(f'Meet ingest: {len(events)} past occurrence(s) in the look-back window')
 
@@ -67,6 +68,9 @@ def ingest_once(config, on_access_error=None):
             result = _process_occurrence(event, config)
         except drive.DriveScopeError:
             # A scope error hits every occurrence at once: abort the run, penalize no one.
+            raise
+        except transcriber.AccountError:
+            # Likewise for an account failure.
             raise
         except drive.DriveAccessError as e:
             entry = ledger.MEET_LEDGER.record_failure(event.id, config.meet_transcripts.max_access_retries)

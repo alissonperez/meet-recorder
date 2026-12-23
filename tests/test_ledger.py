@@ -151,3 +151,43 @@ def test_missing_paths_kept_when_pruning_is_off(meet):
     meet.record_failure('/no/such/file.wav', max_retries=5, now=now - timedelta(hours=2))
 
     assert meet.due_keys(now=now) == ['/no/such/file.wav']
+
+
+def test_uncounted_failure_leaves_attempts_unchanged_and_waits_an_hour(meet):
+    now = _now()
+    meet.record_failure('e1', max_retries=5, now=now - timedelta(hours=2))
+
+    entry = meet.record_uncounted_failure('e1', now=now)
+
+    assert entry == ledger.LedgerEntry('deferred', 1)
+    assert meet.get('e1', now=now) == entry
+    assert meet.due_keys(now=now + timedelta(minutes=59)) == []
+    assert meet.due_keys(now=now + timedelta(hours=1)) == ['e1']
+
+
+def test_blocked_entry_is_due_immediately(meet, _ledger_dir):
+    now = _now()
+
+    entry = meet.record_uncounted_failure('e1', blocked=True, now=now)
+
+    assert entry == ledger.LedgerEntry('deferred', 0)
+    assert meet.due_keys(now=now) == ['e1']
+    assert meet.should_skip('e1', now=now) is False
+    assert json.loads((_ledger_dir / meet.filename).read_text())['e1'] == {
+        'status': 'deferred', 'attempts': 0, 'last_attempt': now.isoformat(), 'blocked': True,
+    }
+
+
+@pytest.mark.parametrize('rewrite', [
+    lambda meet, now: meet.record_failure('e1', max_retries=5, now=now),
+    lambda meet, now: meet.record_uncounted_failure('e1', now=now),
+    lambda meet, now: meet.mark_done('e1', now=now),
+])
+def test_blocked_flag_only_reflects_the_latest_outcome(meet, _ledger_dir, rewrite):
+    now = _now()
+    meet.record_uncounted_failure('e1', blocked=True, now=now)
+
+    rewrite(meet, now)
+
+    assert 'blocked' not in json.loads((_ledger_dir / meet.filename).read_text())['e1']
+    assert meet.due_keys(now=now) == []

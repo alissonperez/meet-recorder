@@ -806,6 +806,129 @@ def test_transcribe_chunk_missing_api_key_never_reaches_the_request(monkeypatch,
     posted.assert_not_called()
 
 
+# --- Account failures ----------------------------------------------------------
+
+def _limit_body(source):
+    return {'error': {'code': 0, 'message': 'x', 'metadata': {'limit_source': source}}}
+
+
+ACCOUNT_FAILURE_CASES = [
+    (401, {}, transcriber.INVALID_KEY),
+    (401, _limit_body('openrouter_key_limit'), transcriber.INVALID_KEY),
+    (402, _limit_body('openrouter_in_flight_budget'), None),
+    (402, _limit_body('openrouter_credits'), transcriber.INSUFFICIENT_CREDITS),
+    (402, {'error': {'code': 402, 'message': 'x'}}, transcriber.INSUFFICIENT_CREDITS),
+    (402, b'', transcriber.INSUFFICIENT_CREDITS),
+    (402, b'<html>', transcriber.INSUFFICIENT_CREDITS),
+    (403, _limit_body('openrouter_key_limit'), transcriber.SPENDING_LIMIT),
+    (403, _limit_body('openrouter_workspace_budget'), transcriber.SPENDING_LIMIT),
+    (403, _limit_body('openrouter_guardrail_budget'), transcriber.SPENDING_LIMIT),
+    (403, _limit_body('something_else'), None),
+    (403, {'error': {'code': 403, 'metadata': {'reasons': ['violence']}}}, None),
+    (403, b'', None),
+    (403, b'<html>', None),
+    (403, b'\xff\xfe\x00', None),
+    (403, [], None),
+    (403, {'error': 'text'}, None),
+    (403, {'error': {'metadata': None}}, None),
+    (403, _limit_body(['openrouter_key_limit']), None),
+    (400, _limit_body('openrouter_key_limit'), None),
+    (429, _limit_body('openrouter_guardrail_rate_limit'), None),
+    (500, b'', None),
+]
+
+
+def _response(status, body):
+    content = {'content': body} if isinstance(body, bytes) else {'json': body}
+    return transcriber.httpx.Response(
+        status, request=transcriber.httpx.Request('POST', 'https://api.test/v1'), **content,
+    )
+
+
+@pytest.mark.parametrize('status, body, reason', ACCOUNT_FAILURE_CASES)
+def test_account_failure_reason(status, body, reason):
+    assert transcriber._account_failure_reason(_response(status, body)) == reason
+
+
+@pytest.mark.parametrize('status, body, reason', [
+    (401, {}, transcriber.INVALID_KEY),
+    (402, {}, transcriber.INSUFFICIENT_CREDITS),
+    (403, _limit_body('openrouter_key_limit'), transcriber.SPENDING_LIMIT),
+    (403, {}, None),
+    (402, _limit_body('openrouter_in_flight_budget'), None),
+])
+def test_transcription_reports_account_failures_without_retry_or_fallback(monkeypatch, tmp_path, status, body, reason):
+    chunk = tmp_path / 'chunk.mp3'
+    chunk.write_bytes(b'audio')
+    monkeypatch.setenv('OPENROUTER_API_KEY', 'test-key')
+    post = Mock(return_value=_response(status, body))
+    monkeypatch.setattr(transcriber.httpx, 'post', post)
+
+    with pytest.raises(transcriber.TranscriptionError) as exc_info:
+        transcriber._transcribe_chunk(str(chunk), _chunk_config(transcription_fallback_model='fallback'))
+
+    post.assert_called_once()
+    assert exc_info.value.retryable is False
+    assert isinstance(exc_info.value, transcriber.AccountError) is (reason is not None)
+    assert getattr(exc_info.value, 'reason', None) == reason
+
+
+@pytest.mark.parametrize('status, body, reason', [
+    (401, {}, transcriber.INVALID_KEY),
+    (402, {}, transcriber.INSUFFICIENT_CREDITS),
+    (403, _limit_body('openrouter_workspace_budget'), transcriber.SPENDING_LIMIT),
+    (403, {}, None),
+    (402, _limit_body('openrouter_in_flight_budget'), None),
+])
+def test_chat_completion_reports_account_failures(monkeypatch, status, body, reason):
+    # Through the real SDK, so the error it builds from the response is the one classified.
+    monkeypatch.setenv('OPENROUTER_API_KEY', 'test-key')
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return _response(status, body)
+
+    http_client = transcriber.httpx.Client(transport=transcriber.httpx.MockTransport(respond))
+    real_openai = transcriber.OpenAI
+    monkeypatch.setattr(transcriber, 'OpenAI', lambda **kwargs: real_openai(http_client=http_client, **kwargs))
+
+    with pytest.raises(transcriber.TranscriptionError) as exc_info:
+        transcriber._chat_completion('m', 'sys', 'user', SimpleNamespace(base_url='https://api.test/v1'))
+
+    assert len(requests) == 1
+    assert isinstance(exc_info.value, transcriber.AccountError) is (reason is not None)
+    assert getattr(exc_info.value, 'reason', None) == reason
+
+
+@pytest.mark.parametrize('value', [None, ''])
+def test_missing_api_key_is_an_account_failure(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv('OPENROUTER_API_KEY', raising=False)
+    else:
+        monkeypatch.setenv('OPENROUTER_API_KEY', value)
+    client = Mock()
+    monkeypatch.setattr(transcriber, 'OpenAI', client)
+
+    with pytest.raises(transcriber.AccountError) as exc_info:
+        transcriber._chat_completion('m', 'sys', 'user', SimpleNamespace(base_url='https://api.test/v1'))
+
+    assert exc_info.value.reason == transcriber.INVALID_KEY
+    client.assert_not_called()
+
+
+def test_account_failure_at_the_summary_writes_no_output(monkeypatch, tmp_path):
+    _mock_pipeline(monkeypatch, tmp_path)
+    error = transcriber.AccountError('no credits', transcriber.INSUFFICIENT_CREDITS)
+    monkeypatch.setattr(transcriber, '_generate_summary', Mock(side_effect=error))
+    config = _transcribe_config(tmp_path)
+
+    with pytest.raises(transcriber.AccountError):
+        asyncio.run(transcriber.transcribe(_recording(tmp_path), config))
+
+    assert list(tmp_path.rglob('*.md')) == []
+
+
 # --- Post-success recording rename -------------------------------------------
 
 RENAME_TIMESTAMP = '2024-03-15_10-00-00'
